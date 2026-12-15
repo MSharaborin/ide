@@ -303,6 +303,7 @@ fn main() -> io::Result<()> {
     }
     if path == "--help" || path == "-h" {
         println!("ide [папка или файл]  ·  Space h — помощь  ·  :qa — выход");
+        println!("ide --build — обновить сборку IDE из локальных исходников");
         println!(
             "./ide --install — установить IDE и ty  ·  ide --install-ty — проверить и установить ty"
         );

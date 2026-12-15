@@ -78,6 +78,7 @@ pub enum Kind {
     Remotes,
     AddOrigin,
     Commit,
+    Fetch,
     Git,
     Index { stage: bool, count: usize },
     Diff,

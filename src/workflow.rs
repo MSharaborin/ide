@@ -173,7 +173,7 @@ impl App {
                             }
                             self.git.start(Action::Status)?
                         }
-                        Kind::Git | Kind::Commit => {
+                        Kind::Git | Kind::Commit | Kind::Fetch => {
                             if let Some(sync) = &mut self.git.sync {
                                 sync.exit = Some(code);
                             }
@@ -187,7 +187,9 @@ impl App {
                                 }
                             }
                             self.git.log.push(&format!("git · exit {code}"));
-                            self.reload()?;
+                            if !matches!(kind, Kind::Fetch) {
+                                self.reload()?;
+                            }
                             self.git.start(Action::Status)?
                         }
                         Kind::Diff => {

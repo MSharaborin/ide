@@ -82,6 +82,7 @@ impl App {
             matches!(
                 job.kind,
                 Kind::Git
+                    | Kind::Fetch
                     | Kind::GitInit
                     | Kind::AddOrigin
                     | Kind::Commit

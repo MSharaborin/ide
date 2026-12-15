@@ -724,7 +724,7 @@ impl App {
         } else if self.focus == Focus::Tree {
             " / поиск файла   S Source   T тесты   Space p v venv   v отметить   y копировать   p вставить   a файл   A папка   r имя   D удалить   Space h помощь"
         } else if self.panel == Some(Panel::Git) && self.focus == Focus::Panel {
-            " p pull  P push  c коммит  o открыть  s переключить  a stage  u unstage  i init/origin  0 все  1 Staged  2 Unstaged  3 Untracked  h история"
+            " f fetch  p pull  P push  c коммит  o открыть  s переключить  a stage  u unstage  i init/origin  0 все  1 Staged  2 Unstaged  3 Untracked  h история"
         } else if self.output_focused() {
             " / поиск  n/N совпадения  v/V выделить  y копировать  gg/G начало/конец  Space r o к коду  Esc закрыть"
         } else if self.focus == Focus::Panel
@@ -838,7 +838,7 @@ impl App {
         } else if self.prefix == " r" {
             s.line(h - 1, BLUE, BG, " Space r   r запуск   s стоп   o OUTPUT   Тесты · a все   f файл   t под курсором   l повторить");
         } else if self.prefix == " g" {
-            s.line(h - 1, BLUE, BG, " Space g   g Git   t подсветка   h история   c коммит   p pull   P push   i init/origin");
+            s.line(h - 1, BLUE, BG, " Space g   g Git   t подсветка   h история   c коммит   f fetch   p pull   P push   i init/origin");
         } else if !self.prefix.is_empty() {
             s.line(h - 1, BLUE, BG, &self.prefix.replace(' ', " Space "))
         } else if !self.message.is_empty() {

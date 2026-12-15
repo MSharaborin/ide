@@ -475,6 +475,22 @@ fn git_local_roundtrip() {
     git(&second, &["commit", "-am", "update"]);
     git(&second, &["push"]);
     app.open(&path).unwrap();
+    let head = git(&root, &["rev-parse", "HEAD"]);
+    app.tabs[0].insert("#");
+    for ch in " gf".chars() {
+        press(&mut app, Key::Ch(ch));
+    }
+    let sync = app.git.sync.as_ref().unwrap();
+    assert_eq!(sync.label, "f  Fetch");
+    assert_eq!(sync.exit, Some(0));
+    assert_eq!(git(&root, &["rev-parse", "HEAD"]), head);
+    assert_eq!(
+        git(&root, &["rev-parse", "origin/main"]),
+        git(&second, &["rev-parse", "HEAD"])
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), "print(123)\n");
+    assert_eq!(app.tabs[0].line(), "#print(123)");
+    app.tabs[0].undo();
     for ch in " gp".chars() {
         press(&mut app, Key::Ch(ch));
     }

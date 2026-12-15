@@ -73,6 +73,7 @@ pub enum Action {
     History(usize),
     Files(String),
     Commit(String),
+    Fetch,
     Push,
     Pull,
     Branches,
@@ -302,6 +303,11 @@ impl Git {
             Commit(message) => {
                 kind = Kind::Commit;
                 cmd.args(["commit", "-m", &message]);
+            }
+            Fetch => {
+                kind = Kind::Fetch;
+                sync_label = Some("f  Fetch");
+                cmd.args(["fetch", "origin"]);
             }
             Push => {
                 sync_label = Some("P  Push");
