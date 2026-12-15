@@ -69,6 +69,10 @@ pub enum Kind {
     LanguageServer,
     Ruff,
     Status,
+    GitInit,
+    Remotes,
+    AddOrigin,
+    Commit,
     Git,
     Index { stage: bool, count: usize },
     Diff,
@@ -134,6 +138,7 @@ impl Job {
                 Kind::Run => stream(out, &tx),
                 Kind::Ruff
                 | Kind::Status
+                | Kind::Remotes
                 | Kind::Branches
                 | Kind::Metadata(_)
                 | Kind::History(_)

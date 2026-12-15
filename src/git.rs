@@ -43,6 +43,7 @@ pub struct Git {
     pub unborn: bool,
     pub files: Vec<File>,
     pub changes: tree::Changes,
+    pub commit_draft: String,
     pub log: Log,
     pub job: Option<Job>,
     pub raw: Vec<u8>,
@@ -53,6 +54,8 @@ pub struct Git {
     pub refresh_diff: bool,
 }
 pub enum Action {
+    Init,
+    AddOrigin(String),
     Status,
     Toggle,
     Stage,
@@ -68,6 +71,34 @@ pub enum Action {
     Switch(String),
     Create(String),
 }
+// Accept clone URLs and SSH's user@host:path syntax, not shell commands or
+// external remote helpers. Avoid saving embedded HTTPS credentials in .git/config.
+pub fn valid_origin(url: &str) -> bool {
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    if let Some((scheme, rest)) = url.split_once("://") {
+        let Some((host, path)) = rest.split_once('/') else {
+            return false;
+        };
+        return !path.is_empty()
+            && match scheme {
+                "https" | "http" | "git" => !host.is_empty() && !host.contains('@'),
+                "ssh" => !host.is_empty() && !host.ends_with('@'),
+                "file" => host.is_empty() || host == "localhost",
+                _ => false,
+            };
+    }
+    url.split_once(':').is_some_and(|(host, path)| {
+        !host.is_empty()
+            && !host.starts_with('-')
+            && !host.contains('/')
+            && !host.ends_with('@')
+            && !path.is_empty()
+            && !path.starts_with(':')
+    })
+}
+
 pub fn path(b: &[u8]) -> PathBuf {
     OsStr::from_bytes(b).into()
 }
@@ -125,12 +156,37 @@ impl Git {
     }
     pub fn start(&mut self, a: Action) -> io::Result<()> {
         use Action::*;
+        // These operations refresh status themselves when done.
+        if matches!(a, Init | AddOrigin(_) | Commit(_))
+            && !self.refresh_diff
+            && self
+                .job
+                .as_ref()
+                .is_some_and(|job| matches!(job.kind, Kind::Status))
+        {
+            self.job = None;
+        }
         if self.job.is_some() {
             return Err(io::Error::other("Git занят"));
         }
         let mut cmd = command();
         let mut kind = Kind::Git;
         match a {
+            Init if self.root.join(".git").exists() => {
+                kind = Kind::Remotes;
+                cmd.arg("remote");
+            }
+            Init => {
+                kind = Kind::GitInit;
+                cmd.args(["init", "-b", "main"]);
+            }
+            AddOrigin(url) => {
+                if !valid_origin(&url) {
+                    return Err(io::Error::other("Нужна ссылка HTTPS или SSH без пароля"));
+                }
+                kind = Kind::AddOrigin;
+                cmd.args(["remote", "add", "origin", &url]);
+            }
             Status => {
                 kind = Kind::Status;
                 cmd.args([
@@ -234,6 +290,7 @@ impl Git {
                     .stdin(paths.into_inner()?);
             }
             Commit(message) => {
+                kind = Kind::Commit;
                 cmd.args(["commit", "-m", &message]);
             }
             Push => {

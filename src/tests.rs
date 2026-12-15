@@ -126,6 +126,132 @@ fn action(a: &mut App, act: Action) {
     );
 }
 #[test]
+fn git_init_prompts_for_origin_without_staging_or_publishing() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    fs::write(root.join("demo.py"), "print(1)\n").unwrap();
+    let mut app = App::new(root.into()).unwrap();
+    app.open(&root.join("demo.py")).unwrap();
+    for ch in " gi".chars() {
+        press(&mut app, Key::Ch(ch));
+    }
+    assert_eq!(git(root, &["symbolic-ref", "--short", "HEAD"]), "main");
+    assert!(matches!(app.prompt.as_ref().unwrap().ask, Ask::Origin));
+    assert_eq!(app.git.files[0].status, "??");
+    press(&mut app, Key::Esc);
+    assert!(root.join(".git").is_dir());
+    assert!(git(root, &["remote"]).is_empty());
+    press(&mut app, Key::Ch('i'));
+    let url = "git@example.org:group/project.git";
+    press(&mut app, Key::Paste(url.into()));
+    press(&mut app, Key::Enter);
+    assert_eq!(git(root, &["remote", "get-url", "origin"]), url);
+    assert!(git(root, &["ls-files"]).is_empty());
+    assert!(app.git.unborn);
+    assert!(!app.git.upstream);
+    assert!(app.git.log.lines.iter().all(|l| !l.contains(url)));
+}
+
+#[test]
+fn git_setup_keeps_existing_repo_and_remote() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    git(root, &["init", "-b", "dev"]);
+    git(
+        root,
+        &[
+            "remote",
+            "add",
+            "upstream",
+            "https://example.org/upstream.git",
+        ],
+    );
+    let sub = root.join("sub");
+    fs::create_dir(&sub).unwrap();
+    let mut app = App::new(sub.clone()).unwrap();
+    action(&mut app, Action::Init);
+    assert!(matches!(app.prompt.as_ref().unwrap().ask, Ask::Origin));
+    // Another client may set origin while the prompt is open.
+    git(
+        root,
+        &["remote", "add", "origin", "https://example.org/old.git"],
+    );
+    press(&mut app, Key::Paste("https://example.org/new.git".into()));
+    press(&mut app, Key::Enter);
+    assert!(app.message.contains("Не удалось"));
+    action(&mut app, Action::Init);
+    assert!(app.prompt.is_none());
+    assert!(app.message.contains("уже настроен"));
+    assert!(!sub.join(".git").exists());
+    assert_eq!(app.git.branch, "dev");
+    assert_eq!(
+        git(root, &["remote", "get-url", "origin"]),
+        "https://example.org/old.git"
+    );
+    assert_eq!(git(root, &["remote"]), "origin\nupstream");
+}
+
+#[test]
+fn git_origin_accepts_clone_urls_only() {
+    for url in [
+        "https://example.org/g/repo.git",
+        "ssh://git@example.org:2222/g/repo",
+        "git@example.org:g/repo.git",
+        "file:///tmp/test.git",
+    ] {
+        assert!(git::valid_origin(url));
+    }
+    for url in [
+        "",
+        "git clone https://example.org/x",
+        "https://",
+        "https://user:pass@example.org/x",
+        "ext::command",
+        "-x:foo",
+        "two\nlines",
+    ] {
+        assert!(!git::valid_origin(url));
+    }
+}
+
+#[test]
+fn commit_editor_keeps_failed_draft_and_commits_only_the_index() {
+    use Key::*;
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    git(root, &["init", "-b", "main"]);
+    configure(root);
+    let file = root.join("demo.py");
+    fs::write(&file, "first\n").unwrap();
+    let mut app = App::new(root.into()).unwrap();
+    app.open(&file).unwrap();
+    for ch in " gc".chars() {
+        press(&mut app, Ch(ch));
+    }
+    assert!(app.panel == Some(Panel::Git) && app.focus == Focus::Panel);
+    press(&mut app, Enter);
+    assert!(matches!(app.prompt.as_ref().unwrap().ask, Ask::Commit));
+    assert!(app.message.contains("Введите сообщение"));
+    press(&mut app, Paste("Тет".into()));
+    press(&mut app, Left);
+    press(&mut app, Ch('с'));
+    press(&mut app, Enter);
+    assert!(app.git.unborn);
+    assert_eq!(app.git.commit_draft, "Тест");
+    assert!(app.message.contains("Коммит не создан"));
+    press(&mut app, Ch('a'));
+    fs::write(&file, "later\n").unwrap();
+    press(&mut app, Ch('c'));
+    press(&mut app, Paste("\r\n\r\nОписание".into()));
+    press(&mut app, Enter);
+    assert!(app.prompt.is_none() && app.git.commit_draft.is_empty());
+    assert_eq!(git(root, &["log", "-1", "--format=%B"]), "Тест\n\nОписание");
+    assert_eq!(git(root, &["show", "HEAD:demo.py"]), "first");
+    assert_eq!(fs::read_to_string(file).unwrap(), "later\n");
+    assert_eq!(app.git.files[0].status, " M");
+}
+
+#[test]
 fn git_local_roundtrip() {
     let temp = tempdir().unwrap();
     let root = temp.path().join("checkout");

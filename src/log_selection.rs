@@ -126,7 +126,8 @@ impl App {
         if w < 48 || h < 12 {
             return Ok(false);
         }
-        let first_y = self.layout().1 + 1;
+        let commit_row = panel == Panel::Git && !self.git.branch.is_empty();
+        let first_y = self.layout().1 + 1 + usize::from(commit_row);
         let height = h - 2 - first_y;
         let left = match panel {
             Panel::Output => 1,

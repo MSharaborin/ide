@@ -70,6 +70,57 @@ impl Screen {
     fn line(&mut self, y: usize, fg: u8, bg: u8, s: &str) {
         self.text(0, y, self.w, fg, bg, s)
     }
+    fn commit_editor(&mut self, x: usize, y: usize, height: usize, p: &Prompt, staged: usize) {
+        let width = self.w - x - 1;
+        self.text(
+            x,
+            y,
+            width,
+            BLUE,
+            BAR,
+            &format!("{}  ·  Staged {staged}", p.label),
+        );
+        // Wrap for display only. Preserve pasted line breaks in the actual message.
+        let mut lines = Vec::new();
+        let (mut start, mut col) = (0, 0);
+        let mut cursor = None;
+        for (i, ch) in p.text.char_indices() {
+            let size = terminal::width(ch);
+            if ch != '\n' && col + size > width {
+                lines.push(&p.text[start..i]);
+                start = i;
+                col = 0;
+            }
+            if i == p.index {
+                cursor = Some((col.min(width - 1), lines.len()));
+            }
+            if ch == '\n' {
+                lines.push(&p.text[start..i]);
+                start = i + 1;
+                col = 0;
+            } else {
+                col += size;
+            }
+        }
+        lines.push(&p.text[start..]);
+        if col == width {
+            lines.push("");
+            col = 0;
+        }
+        let (cx, cy) = cursor.unwrap_or((col, lines.len() - 1));
+        let top = (cy + 1).saturating_sub(height - 1);
+        for (i, line) in lines.iter().skip(top).take(height - 1).enumerate() {
+            self.text(
+                x,
+                y + 1 + i,
+                width,
+                TEXT,
+                if top + i == cy { SELECT } else { BG },
+                line,
+            );
+        }
+        self.cursor = Some((x + cx, y + 1 + cy - top));
+    }
     fn flush(mut self) -> io::Result<()> {
         if let Some((x, y)) = self.cursor
             && x < self.w
@@ -503,7 +554,13 @@ impl App {
         let visual = self.focus == Focus::Editor
             && self.view == View::File
             && self.tabs.get(self.tab).is_some_and(|b| b.anchor.is_some());
-        let mode = if self.insert {
+        let composing = self
+            .prompt
+            .as_ref()
+            .is_some_and(|p| matches!(p.ask, Ask::Commit));
+        let mode = if composing {
+            " COMMIT "
+        } else if self.insert {
             " INSERT "
         } else if visual {
             " VISUAL "
@@ -622,7 +679,7 @@ impl App {
         } else if self.focus == Focus::Tree {
             " / поиск файла   S Source   Space p v venv   v отметить   y копировать   p вставить   a файл   A папка   r имя   D удалить   Space h помощь"
         } else if self.panel == Some(Panel::Git) && self.focus == Focus::Panel {
-            " s переключить  a stage  u unstage   0 все  1 Staged  2 Unstaged  3 Untracked   Enter открыть   h история   Space h помощь"
+            " c коммит  s переключить  a stage  u unstage  i init/origin  0 все  1 Staged  2 Unstaged  3 Untracked  h история  Space h помощь"
         } else if self.focus == Focus::Panel
             && (self.panel == Some(Panel::Output)
                 || (self.panel == Some(Panel::Debug) && !self.debug.paused))
@@ -648,12 +705,40 @@ impl App {
             self.draw_search(&mut s, search);
         } else if self.menu.is_some() {
             self.draw_menu(&mut s);
+        } else if composing {
+            if !self.message.is_empty() {
+                s.line(h - 1, GOLD, BG, &self.message);
+            } else if !self.git.files.iter().any(git::File::staged) {
+                s.line(
+                    h - 1,
+                    GOLD,
+                    BG,
+                    " Нет файлов в Staged · Esc к файлам, a добавить, c вернуться к сообщению",
+                );
+            } else {
+                s.line(
+                    h - 1,
+                    CYAN,
+                    BG,
+                    " Enter создать коммит   Esc к файлам   Ctrl+U очистить",
+                );
+            }
         } else if let Some(p) = &self.prompt
             && matches!(p.ask, Ask::Tabs { .. } | Ask::Explorer)
         {
             self.draw_picker(&mut s, p);
         } else if let Some(p) = &self.prompt {
-            let label = if matches!(p.ask, Ask::Venv) {
+            if matches!(p.ask, Ask::Origin) {
+                s.text(
+                    9,
+                    h - 2,
+                    w - 9,
+                    CYAN,
+                    BAR,
+                    "Enter добавить · Esc пропустить · HTTPS или SSH · Ctrl+U очистить",
+                );
+            }
+            let label = if matches!(p.ask, Ask::Venv | Ask::Origin) {
                 format!(
                     " {} {}",
                     p.label,
@@ -1027,13 +1112,19 @@ impl App {
             }
             _ => {
                 let mut left = 0;
+                let (mut y, mut n) = (y, n);
                 let log = if p == Panel::Git {
                     left = self.dimension(Divider::Files);
                     use git::{Entry, Group};
                     let tree = &mut self.git.changes;
                     tree.follow(n);
                     if tree.rows.is_empty() {
-                        s.text(0, y, left - 1, DIM, BAR, " Нет изменений")
+                        let label = if self.git.branch.is_empty() && self.git.job.is_none() {
+                            " i · Создать Git"
+                        } else {
+                            " Нет изменений"
+                        };
+                        s.text(0, y, left - 1, DIM, BAR, label)
                     }
                     for (i, row) in tree.rows.iter().enumerate().skip(tree.top).take(n) {
                         let color = match row.group {
@@ -1066,6 +1157,26 @@ impl App {
                         )
                     }
                     self.draw_divider(s, left, y, y + n);
+                    if let Some(prompt) = &self.prompt
+                        && matches!(prompt.ask, Ask::Commit)
+                    {
+                        let staged = self.git.files.iter().filter(|file| file.staged()).count();
+                        s.commit_editor(left + 1, y, n, prompt, staged);
+                        return;
+                    }
+                    if !self.git.branch.is_empty() {
+                        let label = if self.git.commit_draft.is_empty() {
+                            "c  Сообщение коммита".into()
+                        } else {
+                            format!(
+                                "c  Черновик · {}",
+                                self.git.commit_draft.lines().next().unwrap_or_default()
+                            )
+                        };
+                        s.text(left + 1, y, w - left - 2, CYAN, BAR, &label);
+                        y += 1;
+                        n -= 1;
+                    }
                     &mut self.git.log
                 } else {
                     &mut self.log
@@ -1181,6 +1292,12 @@ impl App {
             self.focus = Focus::Panel;
             if self.panel == Some(Panel::Help) && y == bottom + 1 && x < 20 {
                 self.help_topic(x >= 10);
+            } else if self.panel == Some(Panel::Git)
+                && !self.git.branch.is_empty()
+                && x >= self.dimension(Divider::Files)
+                && (y == bottom + 1 || y >= bottom + 2 + self.git.log.lines.len())
+            {
+                self.begin_commit()?;
             } else if self.panel == Some(Panel::Git) && x < self.dimension(Divider::Files) {
                 let i = self.git.changes.top + y - bottom - 1;
                 if i < self.git.changes.rows.len() {

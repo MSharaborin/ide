@@ -9,7 +9,9 @@ use std::{process::Command, sync::mpsc::TryRecvError};
 impl App {
     fn check_git(&self) -> io::Result<()> {
         if !self.git.root.join(".git").exists() {
-            return Err(io::Error::other("В этой папке нет репозитория Git"));
+            return Err(io::Error::other(
+                "В этой папке нет репозитория Git · Space g i создать",
+            ));
         }
         Ok(())
     }
@@ -22,8 +24,9 @@ impl App {
             }
             return Ok(());
         }
-        self.check_git()?;
-        if self.git.job.is_none() {
+        if let Err(e) = self.check_git() {
+            self.message = e.to_string();
+        } else if self.git.job.is_none() {
             self.git.start(Action::Status)?;
         }
         if self.focus == Focus::Panel {
@@ -33,8 +36,38 @@ impl App {
         Ok(())
     }
 
-    pub fn git_action(&mut self, action: Action) -> io::Result<()> {
+    pub fn begin_commit(&mut self) -> io::Result<()> {
         self.check_git()?;
+        if self
+            .git
+            .job
+            .as_ref()
+            .is_some_and(|job| !matches!(job.kind, Kind::Status | Kind::Index { .. }))
+        {
+            return Err(io::Error::other("Git занят"));
+        }
+        if self.panel != Some(Panel::Git) && self.git.job.is_none() {
+            self.git.start(Action::Status)?;
+        }
+        self.panel(Panel::Git, true);
+        self.ask(Ask::Commit, "Сообщение коммита", vec![]);
+        let prompt = self.prompt.as_mut().unwrap();
+        prompt.text = std::mem::take(&mut self.git.commit_draft);
+        prompt.index = prompt.text.len();
+        Ok(())
+    }
+
+    pub fn git_action(&mut self, action: Action) -> io::Result<()> {
+        if !matches!(action, Action::Init)
+            && let Err(e) = self.check_git()
+        {
+            if matches!(action, Action::Status) {
+                self.panel(Panel::Git, true);
+                self.message = "Нет репозитория Git · i создать и подключить origin".into();
+                return Ok(());
+            }
+            return Err(e);
+        }
         if matches!(action, Action::Pull | Action::Switch(_) | Action::Create(_))
             && (self.tabs.iter().any(Buffer::dirty) || self.job.is_some())
         {
@@ -65,6 +98,39 @@ impl App {
                     let kind = self.git.job.take().unwrap().kind;
                     let refresh_diff = std::mem::take(&mut self.git.refresh_diff);
                     match kind {
+                        Kind::GitInit | Kind::Remotes if code == 0 => {
+                            let connected = matches!(kind, Kind::Remotes)
+                                && self
+                                    .git
+                                    .raw
+                                    .split(|&b| b == b'\n')
+                                    .any(|name| name == b"origin");
+                            if connected {
+                                self.message =
+                                    "origin уже настроен · адрес оставлен без изменений".into();
+                                self.git.log.push(&self.message);
+                            } else if self.panel == Some(Panel::Git)
+                                && self.focus == Focus::Panel
+                                && self.prompt.is_none()
+                                && self.menu.is_none()
+                                && self.search.is_none()
+                            {
+                                self.git
+                                    .log
+                                    .push(&format!("Репозиторий · {}", self.git.root.display()));
+                                self.ask(Ask::Origin, "Ссылка Git (origin)", vec![]);
+                            }
+                            self.git.start(Action::Status)?;
+                        }
+                        Kind::AddOrigin => {
+                            self.message = if code == 0 {
+                                "Удалённый репозиторий origin подключён".into()
+                            } else {
+                                "Не удалось добавить origin · см. журнал Git".into()
+                            };
+                            self.git.log.push(&self.message);
+                            self.git.start(Action::Status)?;
+                        }
                         Kind::Status if code == 0 && !self.git.raw.is_empty() => {
                             self.git.status();
                             if refresh_diff && let Some(d) = &self.git.diff {
@@ -100,7 +166,16 @@ impl App {
                             }
                             self.git.start(Action::Status)?
                         }
-                        Kind::Git => {
+                        Kind::Git | Kind::Commit => {
+                            if matches!(kind, Kind::Commit) {
+                                if code == 0 {
+                                    self.git.commit_draft.clear();
+                                    self.message = "Коммит создан".into();
+                                } else {
+                                    self.message =
+                                        "Коммит не создан · c вернуться к черновику".into();
+                                }
+                            }
                             self.git.log.push(&format!("git · exit {code}"));
                             self.reload()?;
                             self.git.start(Action::Status)?

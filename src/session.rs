@@ -78,12 +78,17 @@ impl App {
         if self.job.is_some() {
             return Err(io::Error::other("Сначала остановите запуск · Space r s"));
         }
-        if self
-            .git
-            .job
-            .as_ref()
-            .is_some_and(|job| matches!(job.kind, Kind::Git | Kind::Index { .. } | Kind::Branches))
-        {
+        if self.git.job.as_ref().is_some_and(|job| {
+            matches!(
+                job.kind,
+                Kind::Git
+                    | Kind::GitInit
+                    | Kind::AddOrigin
+                    | Kind::Commit
+                    | Kind::Index { .. }
+                    | Kind::Branches
+            )
+        }) {
             return Err(io::Error::other("Дождитесь завершения операции Git"));
         }
         Ok(())

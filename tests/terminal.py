@@ -120,7 +120,7 @@ def test(root, what):
         (root/'src/actions.rs').write_text('pub fn hello() {}\n')
     if what == 'git-preview':
         subprocess.run(['git', 'init', '-q', root], check=True)
-    if what in ('git-review', 'git-tree'):
+    if what in ('git-review', 'git-tree', 'git-commit'):
         def git(*args):
             subprocess.run(['git', '-c', 'user.name=Test', '-c', 'user.email=test@example.com',
                             '-c', 'commit.gpgSign=false', '-c', 'core.hooksPath=/dev/null', *args],
@@ -131,6 +131,12 @@ def test(root, what):
         demo = root / 'demo.py'
         original = demo.read_text()
         demo.write_text(original.replace('42', '77'))
+        if what == 'git-commit':
+            for name, value in [('user.name', 'Test'), ('user.email', 'test@example.com'),
+                                ('commit.gpgSign', 'false'), ('core.hooksPath', '/dev/null')]:
+                git('config', '--local', name, value)
+            git('add', 'demo.py')
+            demo.write_text(original.replace('42', '88'))
         if what == 'git-tree':
             git('add', 'demo.py')
             demo.write_text(original.replace('42', '88'))
@@ -643,10 +649,11 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
             s.wait('журнале DEBUG')
             s.send('\x1b[C')
             s.wait('От правки до отправки коммита')
-            s.wait('Что означают статусы')
+            s.wait('Space g i / i')
             s.wait('3 gg a')
             s.wait('git_files_width')
             s.send('\x1b[6~')
+            s.wait('Что означают статусы')
             s.wait('x · Откатить')
             s.wait('layout.diff_left_width')
             s.send('\x1b[F')
@@ -842,6 +849,37 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
             s.send(' h')
             s.wait('НАВИГАЦИЯ')
             s.send('\x1b')
+        elif what == 'git-commit':
+            s.send(' ffdemo.py\r gc')
+            s.wait('Сообщение коммита')
+            s.wait('Enter создать коммит')
+            s.send('Правка')
+            s.wait('MM demo.py')
+            # At 124x36, the first message row sits below the right pane heading.
+            assert re.search(rb'\x1b\[21;43H\x1b\[[\d;]+m' + 'Правка'.encode(), s.screen)
+            assert b'\x1b[21;49H\x1b[?25h' in s.screen
+            s.send('\x1b')
+            s.wait('Черновик · Правка')
+            s.send('\x1b[<0;55;20M\x1b[<0;55;20m')
+            s.wait('Enter создать коммит')
+            s.send('\x15\r')
+            s.wait('Введите сообщение коммита')
+            msg = 'Обновление примера ' + 'строка ' * 14 + 'конец'
+            s.send(f'\x1b[200~{msg}\x1b[201~')
+            s.wait('конец')
+            s.send('\r')
+            s.wait('Коммит создан')
+            s.wait('Unstaged (1)')
+            assert 'Черновик' not in s.read(.02)
+            def read_git(*args):
+                return subprocess.check_output(['git', *args], cwd=root).decode().strip()
+            assert read_git('log', '-1', '--format=%s') == msg
+            assert read_git('rev-list', '--count', 'HEAD') == '2'
+            assert 'number = 77' in read_git('show', 'HEAD:demo.py')
+            assert 'number = 88' in demo.read_text()
+            s.send('c')
+            s.wait('Нет файлов в Staged')
+            s.send('\x1b')
         elif what == 'git-tree':
             s.send(' gg')
             s.wait('Staged (1)')
@@ -950,6 +988,30 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
             s.wait('DIFF')
             s.send('\x1b')
             s.wait('LOG ')
+        elif what == 'git-init':
+            s.send(' gg')
+            s.wait('i создать и подключить origin')
+            assert not (root/'.git').exists()
+            s.send('i')
+            s.wait('Ссылка Git (origin)')
+            s.wait('Untracked (3)')
+            assert (root/'.git').is_dir()
+            s.send('\x1b')
+            assert not subprocess.check_output(['git', 'remote'], cwd=root)
+            s.send(' gi')
+            s.wait('Ссылка Git (origin)')
+            s.send('not-a-url\r')
+            s.wait('Нужна ссылка HTTPS/SSH')
+            url = 'https://example.org/' + 'long-group/' * 12 + 'test.git'
+            s.send(f'\x15\x1b[200~{url}\n\x1b[201~')
+            s.wait('test.git')
+            s.send('\r')
+            s.wait('origin подключён')
+            s.send('i')
+            s.wait('origin уже настроен')
+            actual = subprocess.check_output(['git', 'config', '--get', 'remote.origin.url'], cwd=root)
+            assert actual.decode().strip() == url
+            assert not subprocess.check_output(['git', 'ls-files'], cwd=root)
         elif what in ('git-preview', 'no-git'):
             s.send(' ffdemo.py\ri')
             git_click = '\x1b[<0;106;1M\x1b[<0;106;1m'
@@ -1082,7 +1144,7 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
 
 
 if __name__ == '__main__':
-    for what in (sys.argv[1:] or ['memory','projects','sessions','project-search','text-search','explorer-search','file-copy','settings','resize','help','code-tools','yaml','words','line-edit','auto-pairs','completion','edit','mouse','tabs','tab-search','no-git','git-preview','git-review','git-tree','log-copy','python-project','python-dap','python-tty','python-steps','rust']):
+    for what in (sys.argv[1:] or ['memory','projects','sessions','project-search','text-search','explorer-search','file-copy','settings','resize','help','code-tools','yaml','words','line-edit','auto-pairs','completion','edit','mouse','tabs','tab-search','no-git','git-init','git-preview','git-review','git-tree','git-commit','log-copy','python-project','python-dap','python-tty','python-steps','rust']):
         with tempfile.TemporaryDirectory() as d:
             project = Path(d) / 'project'
             project.mkdir()

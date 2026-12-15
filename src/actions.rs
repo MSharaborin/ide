@@ -173,8 +173,65 @@ impl App {
         self.ask(Ask::Explorer, "Поиск файла", self.tree.files());
     }
 
+    fn commit_key(&mut self, mut p: Prompt, key: Key) -> io::Result<()> {
+        // In the commit editor the cursor is a UTF-8 byte boundary.
+        let prev = || {
+            p.text[..p.index]
+                .char_indices()
+                .next_back()
+                .map_or(0, |(i, _)| i)
+        };
+        let next = || p.index + p.text[p.index..].chars().next().map_or(0, char::len_utf8);
+        match key {
+            Esc | Ctrl('c') => {
+                self.git.commit_draft = p.text;
+                return Ok(());
+            }
+            Enter if p.text.trim().is_empty() => {
+                self.message = "Введите сообщение коммита".into();
+            }
+            Enter => {
+                if let Err(e) = self.git_action(Action::Commit(p.text.trim().into())) {
+                    self.prompt = Some(p);
+                    return Err(e);
+                }
+                self.git.commit_draft = p.text;
+                return Ok(());
+            }
+            Left => p.index = prev(),
+            Right => p.index = next(),
+            Home => p.index = 0,
+            End => p.index = p.text.len(),
+            Back => {
+                let i = prev();
+                p.text.replace_range(i..p.index, "");
+                p.index = i;
+            }
+            Delete => p.text.replace_range(p.index..next(), ""),
+            Ctrl('u') => {
+                p.text.clear();
+                p.index = 0;
+            }
+            Ch(c) if !c.is_control() => {
+                p.text.insert(p.index, c);
+                p.index += c.len_utf8();
+            }
+            Paste(s) => {
+                let text = s.replace("\r\n", "\n").replace('\r', "\n");
+                p.text.insert_str(p.index, &text);
+                p.index += text.len();
+            }
+            _ => (),
+        }
+        self.prompt = Some(p);
+        Ok(())
+    }
+
     fn prompt_key(&mut self, key: Key) -> io::Result<()> {
         let mut p = self.prompt.take().unwrap();
+        if matches!(p.ask, Ask::Commit) {
+            return self.commit_key(p, key);
+        }
         if matches!(p.ask, Ask::Tabs { .. } | Ask::Explorer) {
             let (left, width, first, rows) = p.picker_layout(self);
             let explorer = matches!(p.ask, Ask::Explorer);
@@ -228,8 +285,26 @@ impl App {
                 _ => (),
             }
         }
+        if matches!(p.ask, Ask::Origin)
+            && (matches!(key, Esc | Ctrl('c')) || (key == Enter && p.text.trim().is_empty()))
+        {
+            self.message = "Добавление origin пропущено · i повторить".into();
+            return Ok(());
+        }
         if key == Esc || key == Ctrl('c') {
             return Ok(());
+        }
+        if matches!(p.ask, Ask::Origin) {
+            match key {
+                Enter if !git::valid_origin(p.text.trim()) => {
+                    p.label = "Нужна ссылка HTTPS/SSH".into();
+                    self.prompt = Some(p);
+                    return Ok(());
+                }
+                Ctrl('u') => p.text.clear(),
+                _ => (),
+            }
+            p.label = "Ссылка Git (origin)".into();
         }
         if matches!(p.ask, Ask::Venv)
             && let Mouse(_, y, 0) = key
@@ -328,6 +403,7 @@ impl App {
                 let text = p.text.trim();
                 match p.ask {
                     Ask::Command => self.command(text)?,
+                    Ask::Origin => self.git_action(Action::AddOrigin(text.into()))?,
                     Ask::Venv => {
                         let choice =
                             if text == "auto" || text.starts_with('~') || text.starts_with("../") {
@@ -380,9 +456,6 @@ impl App {
                         }
                         self.tree.refresh()?;
                         self.tree.select(&new)
-                    }
-                    Ask::Commit if !text.is_empty() => {
-                        self.git_action(Action::Commit(text.into()))?
                     }
                     Ask::Branch if !text.is_empty() => {
                         self.git_action(Action::Create(text.into()))?
@@ -492,9 +565,10 @@ impl App {
             " do" => self.debug_step("stepOut")?,
             " dl" => self.debug_step("live")?,
             " gg" => self.git_action(Action::Status)?,
+            " gi" => self.git_action(Action::Init)?,
             " gh" => self.git_action(Action::History(0))?,
             "gt" | "gT" => self.cycle_view(c == 'T'),
-            " gc" => self.ask(Ask::Commit, "Коммит", vec![]),
+            " gc" => self.begin_commit()?,
             " gp" => self.git_action(Action::Push)?,
             " gP" => self.git_action(Action::Pull)?,
             " h" => self.open_help(),
@@ -986,6 +1060,7 @@ impl App {
             Ch('1') => self.git.filter_changes(Some(Group::Staged)),
             Ch('2') => self.git.filter_changes(Some(Group::Unstaged)),
             Ch('3') => self.git.filter_changes(Some(Group::Untracked)),
+            Ch('i') => self.git_action(Action::Init)?,
             Ch('s') => self.git_action(Action::Toggle)?,
             Ch('a') => self.git_action(Action::Stage)?,
             Ch('u') => self.git_action(Action::Unstage)?,
@@ -997,7 +1072,7 @@ impl App {
                     .is_some_and(|(group, _)| group == Group::Staged),
             ))?,
             Ch('D') => self.git_action(Action::Diff(true))?,
-            Ch('c') => self.ask(Ask::Commit, "Коммит", vec![]),
+            Ch('c') => self.begin_commit()?,
             Ch('p') => self.git_action(Action::Push)?,
             Ch('P') => self.git_action(Action::Pull)?,
             Ch('b') => self.git_action(Action::Branches)?,

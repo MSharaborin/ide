@@ -61,6 +61,7 @@ enum Ask {
     New(PathBuf, bool),
     Rename(PathBuf),
     Delete(PathBuf),
+    Origin,
     Commit,
     Branches,
     Branch,
