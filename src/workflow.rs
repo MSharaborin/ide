@@ -80,6 +80,13 @@ impl App {
         Ok(())
     }
     fn poll_git(&mut self) -> io::Result<bool> {
+        // Coalesce bulk saves, and keep changes made while another Git job was running.
+        if self.git.job.is_none()
+            && std::mem::take(&mut self.git.status_pending)
+            && self.git.root.join(".git").exists()
+        {
+            self.git.start(Action::Status)?;
+        }
         let Some(job) = self.git.job.as_mut() else {
             return Ok(false);
         };
@@ -270,6 +277,7 @@ impl App {
     }
     pub fn reload(&mut self) -> io::Result<()> {
         self.tree.refresh()?;
+        self.git.status_pending = true;
         self.tabs.retain_mut(|b| {
             if b.dirty() {
                 return true;
@@ -538,9 +546,7 @@ impl App {
                         }
                         _ => {
                             self.debug = Debugger::default();
-                            if self.focus == Focus::Panel
-                                && matches!(self.panel, Some(Panel::Debug | Panel::Output))
-                            {
+                            if self.focus == Focus::Panel && self.panel == Some(Panel::Debug) {
                                 self.editor_focus();
                             }
                             self.log

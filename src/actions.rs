@@ -92,9 +92,7 @@ impl App {
         if !self.tabs.is_empty() {
             self.save_buffer(self.tab)?;
             self.message = format!("Сохранено · {}", self.tabs[self.tab].path.display());
-            if self.git.job.is_none() && !self.git.branch.is_empty() {
-                self.git.start(Action::Status)?
-            }
+            self.git.status_pending = true;
         }
         Ok(())
     }
@@ -300,6 +298,9 @@ impl App {
         if key == Esc || key == Ctrl('c') {
             return Ok(());
         }
+        if matches!(p.ask, Ask::OutputSearch) && key == Ctrl('u') {
+            p.text.clear();
+        }
         if matches!(p.ask, Ask::Origin) {
             match key {
                 Enter if !git::valid_origin(p.text.trim()) => {
@@ -409,6 +410,7 @@ impl App {
                 let text = p.text.trim();
                 match p.ask {
                     Ask::Command => self.command(text)?,
+                    Ask::OutputSearch => self.log.search_output(&p.text)?,
                     Ask::Origin => self.git_action(Action::AddOrigin(text.into()))?,
                     Ask::Venv => {
                         let choice =
@@ -440,6 +442,7 @@ impl App {
                             fs::create_dir(&path)?
                         } else {
                             fs::File::create_new(&path)?;
+                            self.git.status_pending = true;
                         }
                         self.tree.open.insert(dir);
                         self.tree.refresh()?;
@@ -451,6 +454,7 @@ impl App {
                     Ask::Rename(path) => {
                         let new = explorer::child(path.parent().unwrap(), text)?;
                         fs::rename(&path, &new)?;
+                        self.git.status_pending = true;
                         for b in &mut self.tabs {
                             if let Ok(tail) = b.path.strip_prefix(&path) {
                                 b.rename(if tail.as_os_str().is_empty() {
@@ -496,6 +500,13 @@ impl App {
             self.prefix.clear();
             return Ok(());
         };
+        if self.output_focused() && self.prefix == "g" {
+            self.prefix.clear();
+            if c == 'g' {
+                self.log.output.move_to((0, 0));
+            }
+            return Ok(());
+        }
         if self.focus == Focus::Panel && self.panel == Some(Panel::Git) && self.prefix == "g" {
             self.prefix.clear();
             if c == 'g' {
@@ -561,6 +572,13 @@ impl App {
             " q" => self.close(false, false),
             " Q" => self.request_close_others()?,
             " rr" => self.launch(false)?,
+            " ro" => {
+                if self.output_focused() {
+                    self.editor_focus();
+                } else {
+                    self.panel(Panel::Output, true);
+                }
+            }
             " ra" => self.run_tests(test_run::Scope::All)?,
             " rf" => self.run_tests(test_run::Scope::File)?,
             " rt" => self.run_tests(test_run::Scope::Cursor)?,
@@ -576,6 +594,7 @@ impl App {
             " do" => self.debug_step("stepOut")?,
             " dl" => self.debug_step("live")?,
             " gg" => self.git_action(Action::Status)?,
+            " gt" => self.toggle_git_highlight()?,
             " gi" => self.git_action(Action::Init)?,
             " gh" => self.git_action(Action::History(0))?,
             "gt" | "gT" => self.cycle_view(c == 'T'),
@@ -666,6 +685,9 @@ impl App {
             return Ok(());
         }
         if self.completion_key(&key) {
+            return Ok(());
+        }
+        if self.output_focused() && self.prefix.is_empty() && self.output_key(&key)? {
             return Ok(());
         }
         if self.focus == Focus::Editor
@@ -889,9 +911,7 @@ impl App {
             Ch('p' | 'P') | Ctrl('v') => {
                 let count = self.tree.paste(key == Ch('P'))?;
                 self.message = format!("Скопировано файлов: {count}");
-                if self.git.job.is_none() && !self.git.branch.is_empty() {
-                    self.git.start(Action::Status)?;
-                }
+                self.git.status_pending = true;
             }
             Ch('j') | Down => {
                 self.tree.index = (self.tree.index + 1).min(self.tree.rows.len().saturating_sub(1))
@@ -1029,6 +1049,9 @@ impl App {
         }
     }
     pub fn scroll(&mut self, n: isize) {
+        if self.panel == Some(Panel::Output) {
+            self.log.output.resume();
+        }
         let log = match self.panel {
             Some(Panel::Git) => &mut self.git.log,
             Some(Panel::Debug) if !self.debug.paused => &mut self.log,

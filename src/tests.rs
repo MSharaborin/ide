@@ -1429,6 +1429,37 @@ fn server_results_keep_local_choice_and_skip_unsafe_edits() {
 }
 
 #[test]
+fn explorer_git_status_uses_repo_paths_and_only_unstaged_ancestors() {
+    use git::Group::*;
+    let root = tempdir().unwrap();
+    let base = root.path().join("project");
+    let mut git = Git::new(root.path());
+    git.raw = b"## main\0 M project/src/sub/a\0MM project/src/sub/b\0AM project/partial\0 D project/gone/file\0?? project/new/one\0A  project/added/one\0D  project/back\0?? project/back\0".to_vec();
+    git.status();
+    git.filter_changes(Some(Staged));
+    for path in ["src", "src/sub", "gone"] {
+        assert_eq!(git.explorer_group(&base.join(path), true), Some(Unstaged));
+    }
+    for path in ["sr", "src/s", "src/sub2", "new", "added"] {
+        assert_eq!(git.explorer_group(&base.join(path), true), None);
+    }
+    for (path, group) in [
+        ("src/sub/a", Unstaged),
+        ("src/sub/b", Unstaged),
+        ("partial", Unstaged),
+        ("new/one", Untracked),
+        ("added/one", Staged),
+        ("back", Untracked),
+    ] {
+        assert_eq!(git.explorer_group(&base.join(path), false), Some(group));
+    }
+    git.raw = b"## main\0".to_vec();
+    git.status();
+    assert_eq!(git.explorer_group(&base.join("src"), true), None);
+    assert_eq!(git.explorer_group(&base.join("src/sub/a"), false), None);
+}
+
+#[test]
 fn git_tree_routes_partial_changes_and_tracks_staging_by_path() {
     use Key::*;
     use git::Group::*;

@@ -1,3 +1,6 @@
+mod output;
+pub use output::{Output, character};
+
 use crate::{App, Key, Log, Panel, resize::Divider, terminal::width};
 use regex::Regex;
 use std::{
@@ -41,8 +44,15 @@ impl Drag {
     }
 
     pub fn range(&self, row: usize, line: &str) -> Option<Range<usize>> {
+        if self.anchor == self.end {
+            return None;
+        }
+        self.span(row, line)
+    }
+
+    fn span(&self, row: usize, line: &str) -> Option<Range<usize>> {
         let (start, end) = (self.anchor.min(self.end), self.anchor.max(self.end));
-        if start == end || !(start.0..=end.0).contains(&row) {
+        if !(start.0..=end.0).contains(&row) {
             return None;
         }
         let mut left = if row == start.0 { line.len() } else { 0 };
@@ -71,12 +81,19 @@ impl Drag {
     }
 
     fn text(&self, log: &Log) -> String {
+        if self.anchor == self.end {
+            return String::new();
+        }
+        self.selected_text(log)
+    }
+
+    fn selected_text(&self, log: &Log) -> String {
         let mut result = String::new();
         let first = self.anchor.0.min(self.end.0);
         let last = self.anchor.0.max(self.end.0);
         for (i, line) in log.lines.range(first..=last).enumerate() {
             let line = plain(line);
-            if let Some(range) = self.range(first + i, &line) {
+            if let Some(range) = self.span(first + i, &line) {
                 if i != 0 {
                     result.push('\n');
                 }
@@ -148,15 +165,24 @@ impl App {
                 .min(log.lines.len().saturating_sub(height));
         }
         let row = log.first_visible(height) + y.saturating_sub(first_y).min(height - 1);
-        let point = (
-            row.min(log.lines.len().saturating_sub(1)),
-            x.min(w - 1).saturating_sub(left),
-        );
+        let point_row = row.min(log.lines.len().saturating_sub(1));
+        let offset = if panel == Panel::Output
+            && log.output.left > 0
+            && let Some(line) = log.lines.get(point_row)
+        {
+            character(&plain(line), log.output.left).1
+        } else {
+            0
+        };
+        let point = (point_row, x.min(w - 1).saturating_sub(left) + offset);
         if let Some(mut selection) = drag
             && !matches!(key, Key::Mouse(_, _, 0))
         {
             selection.end = point;
             if matches!(key, Key::Release(..)) {
+                if panel == Panel::Output {
+                    log.output.click(point);
+                }
                 let text = selection.text(log);
                 if !text.is_empty() {
                     copy(&text)
@@ -169,6 +195,9 @@ impl App {
             return Ok(true);
         }
         if (first_y..h - 2).contains(&y) && x >= left && row < log.lines.len() {
+            if panel == Panel::Output {
+                log.output.click(point);
+            }
             log.drag = Some(Drag {
                 panel,
                 anchor: point,

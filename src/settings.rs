@@ -181,14 +181,14 @@ impl Settings {
         {
             return Err(io::Error::other("settings.json · tab_size от 1 до 8"));
         }
-        for key in ["auto_pairs", "highlight_unused"] {
+        for key in ["auto_pairs", "highlight_git", "highlight_unused"] {
             if data.get(key).is_some_and(|v| !v.is_boolean()) {
                 return Err(io::Error::other(format!(
                     "settings.json · {key} ожидает true или false"
                 )));
             }
         }
-        for group in ["layout", "tools"] {
+        for group in ["layout", "tools", "git_colors"] {
             let Some(values) = data.get(group) else {
                 continue;
             };
@@ -199,13 +199,13 @@ impl Settings {
             }
             for key in DEFAULTS[group].as_object().unwrap().keys() {
                 let v = &values[key];
-                if v.is_null() {
+                if values.get(key).is_none() || (group != "git_colors" && v.is_null()) {
                     continue;
                 }
-                let valid = if group == "layout" {
-                    matches!(v.as_u64(), Some(1..=65535))
-                } else {
-                    v.as_str().is_some_and(|s| !s.trim().is_empty())
+                let valid = match group {
+                    "layout" => matches!(v.as_u64(), Some(1..=65535)),
+                    "git_colors" => matches!(v.as_u64(), Some(0..=255)),
+                    _ => v.as_str().is_some_and(|s| !s.trim().is_empty()),
                 };
                 if !valid {
                     return Err(io::Error::other(format!(
@@ -259,6 +259,21 @@ impl Settings {
         self.0["tab_size"].as_u64().unwrap_or(4) as usize
     }
 
+    pub fn highlight_git(&self) -> bool {
+        self.0["highlight_git"] != false
+    }
+
+    pub fn git_color(&self, group: git::Group) -> u8 {
+        let key = match group {
+            git::Group::Untracked => "untracked",
+            git::Group::Staged => "staged",
+            git::Group::Unstaged => "unstaged",
+        };
+        self.0["git_colors"][key]
+            .as_u64()
+            .unwrap_or_else(|| DEFAULTS["git_colors"][key].as_u64().unwrap()) as u8
+    }
+
     pub fn tool(&self, name: &str) -> Option<&str> {
         self.0["tools"][name].as_str()
     }
@@ -305,7 +320,8 @@ impl App {
         if !self.tabs.iter().any(|b| b.path == file && b.dirty()) {
             let latest = Settings::load(&file)?;
             let mut next = latest.0.clone();
-            for key in ["lsp", "ruff", "tools"] {
+            next["highlight_git"] = json!(latest.highlight_git());
+            for key in ["lsp", "ruff", "tools", "git_colors"] {
                 next[key] = latest.section(key);
             }
             if next != latest.0 {
@@ -329,17 +345,20 @@ impl App {
     }
 
     pub fn save_buffer(&mut self, index: usize) -> io::Result<()> {
-        if self.tabs[index].dirty() && self.save_project_config(index)? {
+        if !self.tabs[index].dirty() {
+            return Ok(());
+        }
+        self.git.status_pending = true;
+        if self.save_project_config(index)? {
             return Ok(());
         }
         let b = &mut self.tabs[index];
-        if b.dirty() && path().is_ok_and(|p| p == b.path) {
+        if path().is_ok_and(|p| p == b.path) {
             let settings = Settings::parse(&b.lines.join("\n"))?;
             b.save()?;
             self.apply_settings(settings);
         } else {
-            let check =
-                b.dirty() && b.lang() == "Python" && self.settings.0["ruff"]["on_save"] != false;
+            let check = b.lang() == "Python" && self.settings.0["ruff"]["on_save"] != false;
             b.save()?;
             if check {
                 self.ruff.enqueue(b);
@@ -352,6 +371,18 @@ impl App {
         for i in 0..self.tabs.len() {
             self.save_buffer(i)?;
         }
+        Ok(())
+    }
+
+    pub fn toggle_git_highlight(&mut self) -> io::Result<()> {
+        let enabled = !self.settings.highlight_git();
+        self.change_settings(|settings| settings["highlight_git"] = json!(enabled))?;
+        self.message = if enabled {
+            "Подсветка Git включена"
+        } else {
+            "Подсветка Git отключена"
+        }
+        .into();
         Ok(())
     }
 
@@ -422,14 +453,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn git_colors_accept_palette_indices_and_fill_missing_defaults() {
+        use git::Group::*;
+        let settings = Settings::parse(r#"{"git_colors":{"staged":0,"unstaged":255}}"#).unwrap();
+        assert_eq!(settings.git_color(Staged), 0);
+        assert_eq!(settings.git_color(Unstaged), 255);
+        assert_eq!(settings.git_color(Untracked), 203);
+        assert_eq!(Settings::parse("{}").unwrap().git_color(Unstaged), 208);
+        assert!(settings.highlight_git());
+        assert!(
+            !Settings::parse(r#"{"highlight_git":false}"#)
+                .unwrap()
+                .highlight_git()
+        );
+    }
+
+    #[test]
     fn settings_validate_layout_and_tools() {
         for input in [
             "[]",
             r#"{"layout": 1}"#,
+            r#"{"git_colors": "red"}"#,
+            r#"{"git_colors": {"untracked": -1}}"#,
+            r#"{"git_colors": {"unstaged": 256}}"#,
+            r#"{"git_colors": {"staged": 3.5}}"#,
             r#"{"layout": {"git_height": -1}}"#,
             r#"{"layout": {"sidebar_width": 1.5}}"#,
             r#"{"tab_size": 0}"#,
             r#"{"highlight_unused": 1}"#,
+            r#"{"highlight_git": "false"}"#,
             r#"{"auto_pairs": "false"}"#,
             r#"{"tools": {"python": ""}}"#,
             r#"{"lsp": {"enabled": "true"}}"#,

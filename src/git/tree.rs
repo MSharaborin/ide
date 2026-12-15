@@ -157,6 +157,33 @@ impl Changes {
 }
 
 impl Git {
+    // Both lists are sorted by path components, so one binary search also
+    // covers the descendants of a collapsed Explorer directory.
+    pub fn explorer_group(&self, path: &Path, directory: bool) -> Option<Group> {
+        let path = path.strip_prefix(&self.root).ok()?;
+        if directory {
+            let at = self
+                .unstaged
+                .partition_point(|&i| self.files[i].path.as_path() <= path);
+            let i = *self.unstaged.get(at)?;
+            return self.files[i]
+                .path
+                .starts_with(path)
+                .then_some(Group::Unstaged);
+        }
+        let at = self.files.partition_point(|f| f.path.as_path() < path);
+        let same = &self.files[at..];
+        // MM/AM still need staging. A staged deletion may also have an
+        // untracked replacement at exactly the same path.
+        [Group::Unstaged, Group::Untracked, Group::Staged]
+            .into_iter()
+            .find(|g| {
+                same.iter()
+                    .take_while(|f| f.path == path)
+                    .any(|f| g.includes(f))
+            })
+    }
+
     // Collect from status, not from the visible (possibly folded) tree.
     pub(super) fn index_targets(&self) -> Option<(Group, Vec<&File>)> {
         let row = self.changes.rows.get(self.changes.index)?;
@@ -195,6 +222,13 @@ impl Git {
             )
         });
         files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        self.unstaged.clear();
+        self.unstaged.extend(
+            files
+                .iter()
+                .enumerate()
+                .filter_map(|(i, file)| Group::Unstaged.includes(file).then_some(i)),
+        );
         self.files = files;
         let Some((mut group, path, file)) = old else {
             tree.build(&self.files);

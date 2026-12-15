@@ -1,5 +1,11 @@
 {
   "auto_pairs": true,
+  "git_colors": {
+    "staged": 78,
+    "unstaged": 208,
+    "untracked": 203
+  },
+  "highlight_git": true,
   "highlight_unused": true,
   "layout": {
     "debug_height": null,

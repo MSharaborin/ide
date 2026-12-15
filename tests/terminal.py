@@ -120,17 +120,26 @@ def test(root, what):
         (root/'src/actions.rs').write_text('pub fn hello() {}\n')
     if what == 'git-preview':
         subprocess.run(['git', 'init', '-q', root], check=True)
-    if what in ('git-review', 'git-tree', 'git-commit'):
+    if what in ('git-review', 'git-tree', 'git-commit', 'git-explorer'):
         def git(*args):
             subprocess.run(['git', '-c', 'user.name=Test', '-c', 'user.email=test@example.com',
                             '-c', 'commit.gpgSign=false', '-c', 'core.hooksPath=/dev/null', *args],
                            cwd=root, check=True)
         git('init', '-q', '-b', 'main')
+        if what == 'git-explorer':
+            (root/'src/lib').mkdir()
+            (root/'src/lib/item.txt').write_text('base\n')
         git('add', '.')
         git('commit', '-qm', 'baseline')
         demo = root / 'demo.py'
         original = demo.read_text()
         demo.write_text(original.replace('42', '77'))
+        if what == 'git-explorer':
+            (root/'src/main.rs').write_text('fn main() {}\n')
+            git('add', 'demo.py', 'src/main.rs')
+            demo.write_text(original.replace('42', '88'))
+            (root/'src/lib/item.txt').write_text('changed\n')
+            (root/'src/new.txt').write_text('new\n')
         if what == 'git-commit':
             for name, value in [('user.name', 'Test'), ('user.email', 'test@example.com'),
                                 ('commit.gpgSign', 'false'), ('core.hooksPath', '/dev/null')]:
@@ -235,17 +244,30 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
             s.wait('[T] other tests')
             s.send('jS')
             s.wait('Source Root добавлен')
+            s.wait('[S] src')
+            s.send('T')
+            s.wait('[S] [T] src')
+            s.send('S')
+            s.wait('◇▸ [T] src')
+            s.send('ST')
+            s.wait('[S] src')
             config = json.loads((root/'.ide/project.json').read_text())
             assert config['test_roots'] == ['other tests'] and config['source_roots'] == ['src']
             s.close()
             s = Session(root, extra_env=extra_env)
             s.wait('[T] other tests')
+            s.wait('[S] src')
             s.send(' fftest_one.py\r ra')
             s.wait('exit code 0', 15)
             s.wait('4 passed')
-            s.send(' rf')
+            s.send(' rf ro')
             s.wait('exit code 0', 15)
             s.wait('3 passed')
+            s.wait('PANEL')
+            s.send('/test_selected\r')
+            assert b'48;5;215mtest_selected' in s.screen
+            s.send(' ro')
+            s.wait('NORMAL')
             s.send('jjjjjj rt')
             s.wait('exit code 0', 15)
             s.wait('2 passed')
@@ -298,6 +320,29 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
 
             s.send(' ffdemo.py\r rr')
             s.wait('exit code 1')
+            s.send(' ro')
+            s.wait('PANEL')
+            s.send('ggy')
+            s.wait('Скопировано в буфер обмена')
+            assert clipboard.read_text().startswith('Run ')
+            s.send('/ROW-1\rny')
+            assert clipboard.read_text() == 'row-11'
+            s.send('NVjjy')
+            assert clipboard.read_text() == 'row-10\nrow-11\nrow-12'
+            s.send('0vll\x03')
+            assert clipboard.read_text() == 'row'
+            s.send('\x06ОШИБКА\rvlllllly')
+            assert clipboard.read_text() == 'ошибка界'
+            s.send('\x01y')
+            text = clipboard.read_text()
+            assert text.startswith('Run ') and text.endswith('exit code 1')
+            assert 'row-00\nrow-01' in text
+            s.send('Gy')
+            assert clipboard.read_text().endswith('exit code 1')
+            s.send(' ro')
+            s.wait('NORMAL')
+            s.wait('RuntimeError:')
+            clipboard.unlink()
             x, y = position('RuntimeError:')
             first_x, first_y = position('Traceback')
             s.send(drag(x, y, x, y))
@@ -408,7 +453,7 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
             s.send(' ps')
             s.wait('Source Root добавлен')
             s.send(' pr')
-            s.wait('◆ PROJECT')
+            s.wait('◆ PROJECT [S]')
             s.send(' pr')
             s.wait('Source Root снят')
             s.send(' pv../test-env\r')
@@ -758,6 +803,7 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
             s.send('\x1b[C')
             s.wait('От правки до отправки коммита')
             s.wait('Space g i / i')
+            s.wait('Space g t')
             s.wait('3 gg a')
             s.wait('git_files_width')
             s.send('\x1b[6~')
@@ -988,6 +1034,62 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
             s.send('c')
             s.wait('Нет файлов в Staged')
             s.send('\x1b')
+        elif what == 'git-explorer':
+            def wait_color(name, index):
+                pattern = rb'\x1b\[38;5;%d;48;5;\d+m[^\x1b]*' % index + re.escape(name.encode())
+                end = time.monotonic() + 5
+                while time.monotonic() < end:
+                    s.read(.05)
+                    if re.search(pattern, s.screen):
+                        return
+                raise AssertionError((name, index, s.read(.02)))
+            s.wait('▸ [G] src')
+            wait_color('demo.py', 208)
+            s.send('STljl')
+            s.wait('[G] [S] [T] src')
+            s.wait('[G] lib')
+            wait_color('main.rs', 78)
+            wait_color('new.txt', 203)
+            wait_color('item.txt', 208)
+            config = json.loads(settings.read_text())
+            config['git_colors'] = {'untracked': 196, 'staged': 46, 'unstaged': 214}
+            settings.write_text(json.dumps(config))
+            s.send(':reload\r')
+            wait_color('main.rs', 46)
+            wait_color('new.txt', 196)
+            wait_color('item.txt', 214)
+            s.send(' gt')
+            s.wait('Подсветка Git отключена')
+            s.wait('▾ [S] [T] src')
+            assert '[G]' not in s.read(.02)
+            for name in ['main.rs', 'new.txt', 'item.txt']:
+                wait_color(name, 189)
+            assert json.loads(settings.read_text())['highlight_git'] is False
+            s.send(' gt')
+            s.wait('Подсветка Git включена')
+            s.wait('[G] [S] [T] src')
+            wait_color('item.txt', 214)
+            git('add', 'src/lib/item.txt')
+            s.send('R')
+            wait_color('item.txt', 46)
+            assert '[G]' not in s.read(.02)
+            s.send('j\ri!\x1b:w\r')
+            s.wait('[G] [S] [T] src')
+            wait_color('item.txt', 214)
+            s.send('Eaadded.txt\r')
+            wait_color('added.txt', 196)
+            s.send(' gt')
+            s.wait('Подсветка Git отключена')
+            s.close()
+            s = Session(root)
+            s.wait('[S] [T] src')
+            wait_color('demo.py', 189)
+            assert '[G]' not in s.read(.02)
+            s.send(' gt')
+            s.wait('[G] [S] [T] src')
+            wait_color('demo.py', 214)
+            saved = json.loads(settings.read_text())
+            assert saved['highlight_git'] is True and saved['git_colors'] == config['git_colors']
         elif what == 'git-tree':
             s.send(' gg')
             s.wait('Staged (1)')
@@ -1257,7 +1359,7 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
 
 
 if __name__ == '__main__':
-    for what in (sys.argv[1:] or ['memory','projects','sessions','project-search','text-search','explorer-search','file-copy','settings','resize','help','code-tools','yaml','words','line-edit','auto-pairs','completion','edit','mouse','tabs','tab-search','no-git','git-init','git-preview','git-review','git-tree','git-commit','log-copy','python-project','python-dap','python-tty','python-steps','rust']):
+    for what in (sys.argv[1:] or ['memory','projects','sessions','project-search','text-search','explorer-search','file-copy','settings','resize','help','code-tools','yaml','words','line-edit','auto-pairs','completion','edit','mouse','tabs','tab-search','no-git','git-init','git-preview','git-review','git-explorer','git-tree','git-commit','log-copy','python-project','python-dap','python-tty','python-steps','rust']):
         with tempfile.TemporaryDirectory() as d:
             project = Path(d) / 'project'
             project.mkdir()

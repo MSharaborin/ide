@@ -15,6 +15,7 @@ pub struct Log {
     bytes: usize,
     pub scroll: usize,
     pub drag: Option<crate::log_selection::Drag>,
+    pub output: crate::log_selection::Output,
     partial: bool,
 }
 impl Log {
@@ -46,11 +47,14 @@ impl Log {
             }
             self.lines.push_back(line[..end].to_owned());
             self.bytes += end;
-            if (self.scroll > 0 || self.drag.is_some()) && !(replacing_tail && i == 0) {
+            if (self.scroll > 0 || self.drag.is_some() || self.output.cursor.is_some())
+                && !(replacing_tail && i == 0)
+            {
                 self.scroll += 1
             }
             while self.bytes > 2 * 1024 * 1024 || self.lines.len() > 5000 {
                 self.bytes -= self.lines.pop_front().unwrap().len();
+                self.output.discard_first_row();
                 if self.drag.as_mut().is_some_and(|d| !d.discard_first_row()) {
                     self.drag = None;
                 }

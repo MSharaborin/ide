@@ -42,10 +42,12 @@ pub struct Git {
     pub upstream: bool,
     pub unborn: bool,
     pub files: Vec<File>,
+    unstaged: Vec<usize>,
     pub changes: tree::Changes,
     pub commit_draft: String,
     pub log: Log,
     pub job: Option<Job>,
+    pub status_pending: bool,
     pub raw: Vec<u8>,
     pub root: PathBuf,
     pub diff: Option<Diff>,
@@ -188,6 +190,7 @@ impl Git {
                 cmd.args(["remote", "add", "origin", &url]);
             }
             Status => {
+                self.status_pending = false;
                 kind = Kind::Status;
                 cmd.args([
                     "--no-optional-locks",

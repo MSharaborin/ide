@@ -212,20 +212,21 @@ impl App {
         if side > 0 && !finding_file {
             let sources = self.settings.sources(&self.tree.root);
             let test_roots = self.test_roots();
+            let git = self.settings.highlight_git().then_some(&self.git);
             let focused = self.focus == Focus::Tree;
-            let mut header = if self.tree.marked.is_empty() {
-                "  PROJECT".to_string()
-            } else {
-                format!("  PROJECT  ✓ {}", self.tree.marked.len())
-            };
-            header.replace_range(
-                ..1,
-                if sources.contains(&self.tree.root) {
-                    "◆"
+            let mut header = if sources.contains(&self.tree.root) {
+                if side >= 17 {
+                    "◆ PROJECT [S]"
                 } else {
-                    "◇"
-                },
-            );
+                    "◆ PROJECT"
+                }
+            } else {
+                "◇ PROJECT"
+            }
+            .to_owned();
+            if !self.tree.marked.is_empty() {
+                let _ = write!(header, "  ✓ {}", self.tree.marked.len());
+            }
             s.text(0, 1, side, if focused { BLUE } else { DIM }, BAR, &header);
             let button = file_search_button(side);
             let size = columns(button);
@@ -244,6 +245,7 @@ impl App {
                     let marked = self.tree.marked.contains(p);
                     let source = *d && sources.contains(p);
                     let tests = *d && test_roots.contains(p);
+                    let group = git.and_then(|git| git.explorer_group(p, *d));
                     let mark = if *d {
                         if self.tree.open.contains(p) {
                             "▾"
@@ -259,7 +261,9 @@ impl App {
                         0,
                         y,
                         side - 1,
-                        if tests || marked {
+                        if let Some(group) = group {
+                            self.settings.git_color(group)
+                        } else if tests || marked {
                             GREEN
                         } else if source {
                             CYAN
@@ -270,7 +274,7 @@ impl App {
                         },
                         if selected && focused { SELECT } else { BAR },
                         &format!(
-                            "{}{}{} {}{}",
+                            "{}{}{} {}{}{}{}",
                             if source {
                                 "◆"
                             } else if *d {
@@ -282,6 +286,8 @@ impl App {
                             },
                             "  ".repeat(*depth),
                             mark,
+                            if *d && group.is_some() { "[G] " } else { "" },
+                            if source { "[S] " } else { "" },
                             if tests { "[T] " } else { "" },
                             p.file_name().unwrap().to_string_lossy()
                         ),
@@ -585,7 +591,28 @@ impl App {
             if self.insert { GREEN } else { BLUE },
             mode,
         );
-        if self.panel == Some(Panel::Git) && self.focus == Focus::Panel {
+        if self.output_focused() {
+            let (row, col) = self.log.output_point();
+            let count = self.log.lines.len();
+            let mode = if self.log.output.selecting() {
+                " · выделение"
+            } else {
+                ""
+            };
+            s.text(
+                9,
+                h - 2,
+                w - 9,
+                CYAN,
+                BAR,
+                &format!(
+                    "OUTPUT  {}/{}  столбец {}{mode}",
+                    (row + 1).min(count),
+                    count,
+                    col + 1
+                ),
+            );
+        } else if self.panel == Some(Panel::Git) && self.focus == Focus::Panel {
             let tree = &self.git.changes;
             if let Some(row) = tree.rows.get(tree.index) {
                 let path = match &row.entry {
@@ -683,9 +710,11 @@ impl App {
             " / поиск файла   S Source   T тесты   Space p v venv   v отметить   y копировать   p вставить   a файл   A папка   r имя   D удалить   Space h помощь"
         } else if self.panel == Some(Panel::Git) && self.focus == Focus::Panel {
             " o редактировать  c коммит  s переключить  a stage  u unstage  i init/origin  0 все  1 Staged  2 Unstaged  3 Untracked  h история"
+        } else if self.output_focused() {
+            " / поиск  n/N совпадения  v/V выделить  y копировать  gg/G начало/конец  Space r o к коду  Esc закрыть"
         } else if self.focus == Focus::Panel
-            && (self.panel == Some(Panel::Output)
-                || (self.panel == Some(Panel::Debug) && !self.debug.paused))
+            && self.panel == Some(Panel::Debug)
+            && !self.debug.paused
         {
             " Выделите мышью для копирования   PgUp/PgDn прокрутка   Esc закрыть"
         } else if self.view == View::Diff {
@@ -698,6 +727,8 @@ impl App {
             " F10 шаг   Shift+F10 назад   F8 / Shift+F8 точки   F9 точка   F11 внутрь   Shift+F5 стоп"
         } else if self.focus == Focus::Editor && !unused_hint.is_empty() {
             &unused_hint
+        } else if self.panel == Some(Panel::Output) {
+            " Space r o перейти в OUTPUT   Space t скрыть   Space r s стоп   Space h помощь"
         } else {
             " w/b/e по словам   v выделить   V строки   P вставить ниже   Ctrl+/ комментарий   gd определение   / поиск   Space h помощь"
         };
@@ -776,7 +807,9 @@ impl App {
                 )
             }
         } else if self.prefix == " r" {
-            s.line(h - 1, BLUE, BG, " Space r   r запуск   s стоп   Тесты · a все   f файл   t под курсором   l повторить");
+            s.line(h - 1, BLUE, BG, " Space r   r запуск   s стоп   o OUTPUT   Тесты · a все   f файл   t под курсором   l повторить");
+        } else if self.prefix == " g" {
+            s.line(h - 1, BLUE, BG, " Space g   g Git   t подсветка   h история   c коммит   p push   P pull   i init/origin");
         } else if !self.prefix.is_empty() {
             s.line(h - 1, BLUE, BG, &self.prefix.replace(' ', " Space "))
         } else if !self.message.is_empty() {
@@ -839,7 +872,17 @@ impl App {
             } else {
                 " "
             };
-            let (fg, bg) = if i == p.index {
+            let group = if explorer && self.settings.highlight_git() {
+                self.git.explorer_group(&self.tree.root.join(label), false)
+            } else {
+                None
+            };
+            let (fg, bg) = if let Some(group) = group {
+                (
+                    self.settings.git_color(group),
+                    if i == p.index { SELECT } else { BAR },
+                )
+            } else if i == p.index {
                 (BG, BLUE)
             } else {
                 (TEXT, SELECT)
@@ -1187,20 +1230,48 @@ impl App {
                     &mut self.log
                 };
                 log.scroll = log.scroll.min(log.lines.len().saturating_sub(n));
+                let focused = p == Panel::Output && self.focus == Focus::Panel;
+                if focused && log.drag.is_none() {
+                    log.reveal_output(n, w - 1);
+                }
+                let (row, col) = log.output_point();
+                let offset = if p == Panel::Output {
+                    log.output.left
+                } else {
+                    0
+                };
                 let start = log.first_visible(n);
                 for (i, line) in log.lines.iter().skip(start).take(n).enumerate() {
                     let line = log_selection::plain(line);
+                    let active = focused && start + i == row;
                     let color = match line.chars().next() {
                         Some('+') => GREEN,
                         Some('-') => RED,
                         Some('@' | '$') => CYAN,
                         _ => TEXT,
                     };
-                    s.text(left + 1, y + i, w - left - 1, color, BG, &line);
-                    if let Some(range) = log.drag.as_ref().and_then(|d| d.range(start + i, &line)) {
-                        let x = left + 1 + columns(&line[..range.start]);
+                    let (byte, shift) = log_selection::character(&line, offset);
+                    let bg = if active { SELECT } else { BG };
+                    s.text(left + 1, y + i, w - left - 1, color, bg, &line[byte..]);
+                    if active {
+                        s.text(0, y + i, 1, CYAN, bg, "▸");
+                        s.cursor = Some((1 + col.saturating_sub(shift), y + i));
+                    }
+                    let highlight = if let Some(drag) = &log.drag {
+                        drag.range(start + i, &line).map(|range| (range, false))
+                    } else if focused {
+                        log.output.highlight(start + i, &line)
+                    } else {
+                        None
+                    };
+                    if let Some((mut range, hit)) = highlight
+                        && range.end > byte
+                    {
+                        range.start = range.start.max(byte);
+                        let x = left + 1 + columns(&line[byte..range.start]);
                         let selected = &line[range];
-                        s.text(x, y + i, columns(selected), TEXT, 24, selected);
+                        let (fg, bg) = if hit { (BG, GOLD) } else { (TEXT, 24) };
+                        s.text(x, y + i, columns(selected), fg, bg, selected);
                     }
                 }
             }

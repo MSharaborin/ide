@@ -200,9 +200,7 @@ impl App {
             "Замен {} · файлов {applied} · несохранённых вкладок {unsaved}",
             plan.total
         );
-        if self.git.job.is_none() && !self.git.branch.is_empty() {
-            self.git.start(git::Action::Status)?;
-        }
+        self.git.status_pending = true;
         Ok(())
     }
 }

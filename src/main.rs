@@ -55,6 +55,7 @@ enum Panel {
 }
 enum Ask {
     Command,
+    OutputSearch,
     Replace(substitute::Plan),
     Venv,
     Find,
