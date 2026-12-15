@@ -520,6 +520,9 @@ impl App {
     pub fn handle(&mut self, key: Key) -> io::Result<()> {
         // A late Git response must not steal focus after the user starts working.
         self.restoring.active = None;
+        if self.dragging_log() && self.log_mouse(&key)? {
+            return Ok(());
+        }
         if let Some(start) = self.drag_line.take()
             && let Mouse(x, y, 32) | Release(x, y) = key
         {
@@ -688,6 +691,9 @@ impl App {
             return Ok(());
         }
         if let Mouse(x, y, button) = key {
+            if button == 0 {
+                self.log_mouse(&key)?;
+            }
             return self.mouse(x, y, button);
         }
         if key == Ctrl('q') {
@@ -981,6 +987,8 @@ impl App {
             Ch('2') => self.git.filter_changes(Some(Group::Unstaged)),
             Ch('3') => self.git.filter_changes(Some(Group::Untracked)),
             Ch('s') => self.git_action(Action::Toggle)?,
+            Ch('a') => self.git_action(Action::Stage)?,
+            Ch('u') => self.git_action(Action::Unstage)?,
             Ch('h') => self.git_action(Action::History(0))?,
             Enter if self.git.selected().is_none() => self.git.toggle_folder(),
             Ch('d') | Enter => self.git_action(Action::Diff(

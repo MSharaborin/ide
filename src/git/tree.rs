@@ -157,6 +157,26 @@ impl Changes {
 }
 
 impl Git {
+    // Collect from status, not from the visible (possibly folded) tree.
+    pub(super) fn index_targets(&self) -> Option<(Group, Vec<&File>)> {
+        let row = self.changes.rows.get(self.changes.index)?;
+        let files = match &row.entry {
+            Entry::File(i) => vec![&self.files[*i]],
+            _ => {
+                let prefix = row.path(&self.files);
+                self.files
+                    .iter()
+                    .filter(|file| {
+                        row.group.includes(file)
+                            && file.path.starts_with(prefix)
+                            && file.path != prefix
+                    })
+                    .collect()
+            }
+        };
+        Some((row.group, files))
+    }
+
     pub fn selected(&self) -> Option<(Group, &File)> {
         let row = self.changes.rows.get(self.changes.index)?;
         let Entry::File(i) = row.entry else {

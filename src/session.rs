@@ -82,7 +82,7 @@ impl App {
             .git
             .job
             .as_ref()
-            .is_some_and(|job| matches!(job.kind, Kind::Git | Kind::Branches))
+            .is_some_and(|job| matches!(job.kind, Kind::Git | Kind::Index { .. } | Kind::Branches))
         {
             return Err(io::Error::other("Дождитесь завершения операции Git"));
         }

@@ -19,12 +19,13 @@ ESC = re.compile(rb'\x1b\[[?0-9;]*[a-zA-Z]')
 
 
 class Session:
-    def __init__(self, path, controlling=False):
+    def __init__(self, path, controlling=False, extra_env=None):
         self.controlling = controlling
         self.master, self.slave = pty.openpty()
         termios.tcsetwinsize(self.slave, (36, 124))
         self.attrs = termios.tcgetattr(self.slave)
         env = dict(os.environ, XDG_CONFIG_HOME=str(path.parent / '.config'))
+        env.update(extra_env or {})
         options = {}
         if controlling:
             def attach_terminal():
@@ -171,9 +172,69 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
         settings.parent.mkdir(parents=True)
         settings.write_text(json.dumps({'lsp': {'enabled': False},
                                         'tools': {'debugpy_adapter': str(adapter)}}))
-    s = Session(root, controlling=what in ('python-tty', 'python-steps'))
+    extra_env = {}
+    if what == 'log-copy':
+        # Capture pbcopy input without replacing the user's clipboard.
+        clipboard = root.parent / 'clipboard'
+        pbcopy = root.parent / 'pbcopy'
+        pbcopy.write_text('#!/bin/sh\ncat > "$TEST_CLIPBOARD"\n')
+        pbcopy.chmod(0o755)
+        extra_env.update(PATH=f'{root.parent}:{os.environ["PATH"]}', TEST_CLIPBOARD=str(clipboard))
+        subprocess.run(['git', 'init', '-q', root], check=True)
+        (root/'demo.py').write_text('for i in range(25): print(f"row-{i:02}")\n'
+                                    'raise RuntimeError("ошибка界")\n')
+        (root/'src/main.rs').write_text('fn main() { let n: u16 = "wrong"; }\n')
+    s = Session(root, controlling=what in ('python-tty', 'python-steps'), extra_env=extra_env)
     try:
-        if what == 'python-steps':
+        if what == 'log-copy':
+            def position(prefix):
+                match = re.search(rb'\x1b\[(\d+);(\d+)H\x1b\[[\d;]+m' + re.escape(prefix.encode()), s.screen)
+                assert match, (prefix, s.read(.01))
+                return int(match[2]), int(match[1])
+
+            s.send(' ffdemo.py\r rr')
+            s.wait('exit code 1')
+            x, y = position('RuntimeError:')
+            first_x, first_y = position('Traceback')
+            s.send(drag(x, y, x, y))
+            assert not clipboard.exists()
+            s.send(f'\x1b[<0;{x+20};{y}M\x1b[<32;{first_x};{first_y}M')
+            assert b'48;5;24mTraceback' in s.screen
+            s.send(f'\x1b[<0;{first_x};{first_y}m')
+            s.wait('Скопировано в буфер обмена')
+            text = clipboard.read_text()
+            assert text.startswith('Traceback (most recent call last):\n'), text
+            assert text.endswith('\nRuntimeError: ошибка界'), text
+            assert '\x1b' not in text
+            s.send('\x1b[5~')
+            x, y = position('row-17')
+            s.send(drag(x, y, x+5, y))
+            assert clipboard.read_text() == 'row-17'
+            s.send(f'\x1b[<0;{x+5};{y}M\x1b[<64;{x};{y}M\x1b[<0;{x};{y}m')
+            assert clipboard.read_text() == 'row-14\nrow-15\nrow-16\nrow-17'
+            s.send('\x1b[6~\x1b[6~\x1b[<0;14;23M')
+            x, y = position('RuntimeError:')
+            s.send(drag(x+14, y, x+19, y))
+            assert clipboard.read_text() == 'ошибка'
+            s.send(' gg')
+            s.wait('Untracked (3)')
+            s.send('3gga')
+            s.wait('Добавлено в индекс')
+            x, y = position('Добавлено в индекс')
+            assert x > 40
+            s.send(drag(x, y, x+8, y))
+            assert clipboard.read_text() == 'Добавлено'
+            s.send('\x1b ffmain.rs\r rr')
+            s.wait('exit code 101', 30)
+            if 'error[E0308]' not in s.read(.01):
+                s.send('\x1b[5~')
+            x, y = position('error[E0308]')
+            s.send(drag(x, y, x+11, y))
+            assert clipboard.read_text() == 'error[E0308]'
+            pbcopy.write_text('#!/bin/sh\nexit 1\n')
+            s.send(drag(x, y, x+11, y))
+            s.wait('Не удалось скопировать')
+        elif what == 'python-steps':
             f5, f8, f9, f10 = '\x1b[15~', '\x1b[19~', '\x1b[20~', '\x1b[21~'
             stop, previous, back = '\x1b[15;2~', '\x1b[19;2~', '\x1b[21;2:1~'
             s.send(' ffdemo.py\r')
@@ -579,14 +640,17 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
             s.send('\x1b[5~')
             s.wait('Go to Definition')
             s.wait('Space p r')
+            s.wait('журнале DEBUG')
             s.send('\x1b[C')
             s.wait('От правки до отправки коммита')
             s.wait('Что означают статусы')
+            s.wait('3 gg a')
             s.wait('git_files_width')
             s.send('\x1b[6~')
-            s.wait('История коммитов')
             s.wait('x · Откатить')
             s.wait('layout.diff_left_width')
+            s.send('\x1b[F')
+            s.wait('История коммитов')
             s.send('\x1b[<0;4;5M')
             s.wait('Первые шаги')
             s.send('\x1b[<0;13;5M')
@@ -814,6 +878,15 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
             s.wait('number = 88')
             s.send('\x1b0')
             s.wait('Untracked (35)')
+            s.send('3a')
+            s.wait('Untracked (0)')
+            s.wait('файлов 35')
+            s.send('1ggu')
+            s.wait('Staged (0)')
+            s.wait('файлов 36')
+            s.send('0')
+            s.wait('Untracked (35)')
+            s.wait('Unstaged (1)')
         elif what == 'git-review':
             s.send(' ffdemo.py\r')
             s.send(' gg')
@@ -1009,7 +1082,7 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
 
 
 if __name__ == '__main__':
-    for what in (sys.argv[1:] or ['memory','projects','sessions','project-search','text-search','explorer-search','file-copy','settings','resize','help','code-tools','yaml','words','line-edit','auto-pairs','completion','edit','mouse','tabs','tab-search','no-git','git-preview','git-review','git-tree','python-project','python-dap','python-tty','python-steps','rust']):
+    for what in (sys.argv[1:] or ['memory','projects','sessions','project-search','text-search','explorer-search','file-copy','settings','resize','help','code-tools','yaml','words','line-edit','auto-pairs','completion','edit','mouse','tabs','tab-search','no-git','git-preview','git-review','git-tree','log-copy','python-project','python-dap','python-tty','python-steps','rust']):
         with tempfile.TemporaryDirectory() as d:
             project = Path(d) / 'project'
             project.mkdir()

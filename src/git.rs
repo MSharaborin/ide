@@ -6,7 +6,7 @@ use crate::{
 };
 use std::{
     ffi::OsStr,
-    io,
+    io::{self, BufWriter, Seek, Write},
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     process::Command,
@@ -55,6 +55,8 @@ pub struct Git {
 pub enum Action {
     Status,
     Toggle,
+    Stage,
+    Unstage,
     Diff(bool),
     Inspect(Source),
     History(usize),
@@ -187,25 +189,49 @@ impl Git {
                 cmd = source.command();
                 self.pending = Some(source);
             }
-            Toggle => {
-                let (group, entry) = self
-                    .selected()
-                    .ok_or_else(|| io::Error::other("Выберите файл"))?;
-                if group == Group::Staged {
-                    if self.unborn {
-                        cmd.args(["rm", "--cached", "--"]);
-                    } else {
-                        cmd.args(["restore", "--staged", "--"]);
+            Toggle | Stage | Unstage => {
+                let (group, files) = self
+                    .index_targets()
+                    .filter(|(_, files)| !files.is_empty())
+                    .ok_or_else(|| io::Error::other("Нет файлов для обработки"))?;
+                let stage = group != Group::Staged;
+                if matches!(a, Stage) && !stage {
+                    return Err(io::Error::other("Уже в Staged · u снять с подготовки"));
+                }
+                if matches!(a, Unstage) && stage {
+                    return Err(io::Error::other("Снять с подготовки можно в Staged"));
+                }
+                kind = Kind::Index {
+                    stage,
+                    count: files.len(),
+                };
+                if stage {
+                    cmd.arg("add");
+                    if group == Group::Unstaged {
+                        cmd.arg("--update");
                     }
-                    cmd.arg(&entry.path);
                 } else {
-                    cmd.args(["add", "--"]).arg(&entry.path);
+                    // Path-limited reset only touches the index, even before the first commit.
+                    cmd.args(["reset", "-q"]);
                 }
-                if (group == Group::Staged || !entry.staged())
-                    && let Some(old) = &entry.old
-                {
-                    cmd.arg(old);
+                // Avoid ARG_MAX and preserve literal paths, including newlines and non-UTF8.
+                let mut paths = BufWriter::new(tempfile::tempfile()?);
+                for file in files {
+                    paths.write_all(file.path.as_os_str().as_bytes())?;
+                    paths.write_all(&[0])?;
+                    let rename = if stage {
+                        file.status.ends_with('R')
+                    } else {
+                        file.status.starts_with('R')
+                    };
+                    if rename && let Some(old) = &file.old {
+                        paths.write_all(old.as_os_str().as_bytes())?;
+                        paths.write_all(&[0])?;
+                    }
                 }
+                paths.rewind()?;
+                cmd.args(["--pathspec-from-file=-", "--pathspec-file-nul"])
+                    .stdin(paths.into_inner()?);
             }
             Commit(message) => {
                 cmd.args(["commit", "-m", &message]);

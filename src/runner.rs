@@ -14,35 +14,46 @@ pub struct Log {
     pub lines: VecDeque<String>,
     bytes: usize,
     pub scroll: usize,
+    pub drag: Option<crate::log_selection::Drag>,
     partial: bool,
 }
 impl Log {
+    pub fn first_visible(&self, height: usize) -> usize {
+        self.lines.len().saturating_sub(height + self.scroll)
+    }
+
     pub fn append(&mut self, s: &str) {
         if self.partial
             && let Some(mut tail) = self.lines.pop_back()
         {
             self.bytes -= tail.len();
             tail.push_str(s);
-            self.push(&tail);
+            self.push_lines(&tail, true);
         } else {
             self.push(s);
         }
         self.partial = !s.ends_with('\n');
     }
     pub fn push(&mut self, s: &str) {
+        self.push_lines(s, false);
+    }
+    fn push_lines(&mut self, s: &str, replacing_tail: bool) {
         self.partial = false;
-        for line in s.lines() {
+        for (i, line) in s.lines().enumerate() {
             let mut end = line.len().min(2 * 1024 * 1024);
             while !line.is_char_boundary(end) {
                 end -= 1
             }
             self.lines.push_back(line[..end].to_owned());
             self.bytes += end;
-            if self.scroll > 0 {
+            if (self.scroll > 0 || self.drag.is_some()) && !(replacing_tail && i == 0) {
                 self.scroll += 1
             }
             while self.bytes > 2 * 1024 * 1024 || self.lines.len() > 5000 {
-                self.bytes -= self.lines.pop_front().unwrap().len()
+                self.bytes -= self.lines.pop_front().unwrap().len();
+                if self.drag.as_mut().is_some_and(|d| !d.discard_first_row()) {
+                    self.drag = None;
+                }
             }
         }
         self.scroll = self.scroll.min(self.lines.len().saturating_sub(1));
@@ -59,6 +70,7 @@ pub enum Kind {
     Ruff,
     Status,
     Git,
+    Index { stage: bool, count: usize },
     Diff,
     History(usize),
     Files,
@@ -97,13 +109,16 @@ impl Job {
         } else {
             cmd.process_group(0);
         }
-        let mut child = cmd
-            .current_dir(dir)
-            .stdin(if protocol {
+        // Index operations supply a file of NUL-delimited paths as stdin.
+        if !matches!(kind, Kind::Index { .. }) {
+            cmd.stdin(if protocol {
                 Stdio::piped()
             } else {
                 Stdio::null()
-            })
+            });
+        }
+        let mut child = cmd
+            .current_dir(dir)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;

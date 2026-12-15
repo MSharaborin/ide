@@ -622,7 +622,12 @@ impl App {
         } else if self.focus == Focus::Tree {
             " / поиск файла   S Source   Space p v venv   v отметить   y копировать   p вставить   a файл   A папка   r имя   D удалить   Space h помощь"
         } else if self.panel == Some(Panel::Git) && self.focus == Focus::Panel {
-            " 0 все  1 Staged  2 Unstaged  3 Untracked   Enter открыть   s stage/unstage   gg/G   PgUp/Dn   h история   Space h помощь"
+            " s переключить  a stage  u unstage   0 все  1 Staged  2 Unstaged  3 Untracked   Enter открыть   h история   Space h помощь"
+        } else if self.focus == Focus::Panel
+            && (self.panel == Some(Panel::Output)
+                || (self.panel == Some(Panel::Debug) && !self.debug.paused))
+        {
+            " Выделите мышью для копирования   PgUp/PgDn прокрутка   Esc закрыть"
         } else if self.view == View::Diff {
             " [ ] фрагменты   ↑ ↓ строки   ← → сдвиг   r обновить   Esc назад"
         } else if self.view == View::History {
@@ -1066,15 +1071,21 @@ impl App {
                     &mut self.log
                 };
                 log.scroll = log.scroll.min(log.lines.len().saturating_sub(n));
-                let start = log.lines.len().saturating_sub(n + log.scroll);
+                let start = log.first_visible(n);
                 for (i, line) in log.lines.iter().skip(start).take(n).enumerate() {
+                    let line = log_selection::plain(line);
                     let color = match line.chars().next() {
                         Some('+') => GREEN,
                         Some('-') => RED,
                         Some('@' | '$') => CYAN,
                         _ => TEXT,
                     };
-                    s.text(left + 1, y + i, w - left - 1, color, BG, line)
+                    s.text(left + 1, y + i, w - left - 1, color, BG, &line);
+                    if let Some(range) = log.drag.as_ref().and_then(|d| d.range(start + i, &line)) {
+                        let x = left + 1 + columns(&line[..range.start]);
+                        let selected = &line[range];
+                        s.text(x, y + i, columns(selected), TEXT, 24, selected);
+                    }
                 }
             }
         }

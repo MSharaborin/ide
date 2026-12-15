@@ -1237,7 +1237,7 @@ fn git_tree_routes_partial_changes_and_tracks_staging_by_path() {
     a.panel(Panel::Git, true);
     assert_eq!(a.git.changes.rows.len(), 6);
     assert!(a.git.selected().is_none());
-    assert!(a.git.start(Action::Toggle).is_err());
+    assert!(a.git.start(Action::Stage).is_err());
     let first_folder = a.layout().1 + 2;
     press(&mut a, Mouse(3, first_folder, 0));
     assert_eq!(a.git.changes.rows.len(), 7);
@@ -1343,4 +1343,92 @@ fn yaml_viewport_follows_edits_and_comments() {
         b.undo();
         assert_eq!(color(&mut b), Some(syntax::GREEN));
     }
+}
+
+#[test]
+fn git_folded_folder_and_section_limit_changes_to_selected_group() {
+    use Key::*;
+    let d = tempdir().unwrap();
+    let dir = d.path();
+    git(dir, &["init", "-b", "main"]);
+    configure(dir);
+    fs::create_dir_all(dir.join("src/nested")).unwrap();
+    fs::create_dir_all(dir.join("src2")).unwrap();
+    let file = "src/nested/точка [1].py";
+    let removed = "src/old";
+    let added = "src/nested/-new\nliteral*";
+    for path in [file, removed, "src2/other"] {
+        fs::write(dir.join(path), "base\n").unwrap();
+    }
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "-m", "base"]);
+    fs::write(dir.join(file), "index\n").unwrap();
+    git(dir, &["add", file]);
+    fs::write(dir.join(file), "work\n").unwrap();
+    fs::write(dir.join("src2/other"), "outside\n").unwrap();
+    fs::remove_file(dir.join(removed)).unwrap();
+    fs::write(dir.join(added), "new\n").unwrap();
+    let mut a = App::new(dir.into()).unwrap();
+    drain(&mut a);
+    a.panel(Panel::Git, true);
+    press(&mut a, Ch('2'));
+    assert!(a.git.start(Action::Unstage).is_err());
+    press(&mut a, Ch('a'));
+    assert!(a.message.ends_with("файлов 2"));
+    assert_eq!(a.git.changes.filter, Some(git::Group::Unstaged));
+    assert_eq!(git(dir, &["show", &format!(":{file}")]), "work");
+    assert_eq!(git(dir, &["show", ":src2/other"]), "base");
+    assert_eq!(
+        git(dir, &["diff", "--cached", "--diff-filter=D", "--name-only"]),
+        removed
+    );
+    assert_eq!(git(dir, &["ls-files", "--", added]), "");
+    press(&mut a, Ch('3'));
+    press(&mut a, Ch('s'));
+    assert_eq!(git(dir, &["show", &format!(":{added}")]), "new");
+    assert!(a.git.start(Action::Toggle).is_err());
+    // Unstage the entire folded section, leaving both edits and deletions on disk.
+    for key in [Ch('1'), Home, Enter, Ch('u')] {
+        press(&mut a, key);
+    }
+    assert!(a.message.ends_with("файлов 3"));
+    assert_eq!(git(dir, &["diff", "--cached", "--name-only"]), "");
+    assert_eq!(fs::read_to_string(dir.join(file)).unwrap(), "work\n");
+    assert_eq!(fs::read_to_string(dir.join(added)).unwrap(), "new\n");
+    assert!(!dir.join(removed).exists());
+}
+
+#[test]
+fn git_folder_before_first_commit_and_renamed_paths() {
+    use Key::*;
+    let d = tempdir().unwrap();
+    let dir = d.path();
+    git(dir, &["init", "-b", "main"]);
+    configure(dir);
+    fs::create_dir(dir.join("sub")).unwrap();
+    fs::write(dir.join("sub/a"), "one\n").unwrap();
+    fs::write(dir.join("sub/b"), "two\n").unwrap();
+    let mut a = App::new(dir.into()).unwrap();
+    drain(&mut a);
+    a.panel(Panel::Git, true);
+    press(&mut a, Ch('s'));
+    assert_eq!(git(dir, &["ls-files"]), "sub/a\nsub/b");
+    fs::write(dir.join("sub/a"), "modified\n").unwrap();
+    press(&mut a, Ch('u'));
+    assert_eq!(git(dir, &["ls-files"]), "");
+    assert_eq!(fs::read_to_string(dir.join("sub/a")).unwrap(), "modified\n");
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "-m", "first"]);
+    fs::create_dir(dir.join("other")).unwrap();
+    git(dir, &["mv", "sub/a", "other/renamed"]);
+    fs::write(dir.join("other/renamed"), "work\n").unwrap();
+    action(&mut a, Action::Status);
+    press(&mut a, Ch('1'));
+    press(&mut a, Ch('s'));
+    assert_eq!(git(dir, &["diff", "--cached", "--name-only"]), "");
+    assert_eq!(
+        fs::read_to_string(dir.join("other/renamed")).unwrap(),
+        "work\n"
+    );
+    assert!(!dir.join("sub/a").exists());
 }

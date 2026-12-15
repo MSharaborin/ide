@@ -86,6 +86,20 @@ impl App {
                                 .collect();
                             self.ask(Ask::Branches, "Ветка", names)
                         }
+                        Kind::Index { stage, count } => {
+                            if code == 0 {
+                                let action = if stage {
+                                    "Добавлено в индекс"
+                                } else {
+                                    "Снято с подготовки"
+                                };
+                                self.message = format!("{action} · файлов {count}");
+                                self.git.log.push(&self.message);
+                            } else {
+                                self.git.log.push(&format!("git · exit {code}"));
+                            }
+                            self.git.start(Action::Status)?
+                        }
                         Kind::Git => {
                             self.git.log.push(&format!("git · exit {code}"));
                             self.reload()?;

@@ -8,6 +8,7 @@ mod editor;
 mod explorer;
 mod git;
 mod help;
+mod log_selection;
 mod lsp;
 mod projects;
 mod python;
@@ -267,6 +268,7 @@ impl App {
                 && key != Key::Unknown
                 && (self.resize.is_some()
                     || self.drag_line.is_some()
+                    || self.dragging_log()
                     || !matches!(key, Key::Release(..) | Key::Mouse(_, _, 32..=63)))
             {
                 self.message.clear();
