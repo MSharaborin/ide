@@ -1,5 +1,5 @@
+pub mod database;
 mod yaml;
-pub use yaml::{Yaml, YamlCache};
 
 pub const TEXT: u8 = 189;
 pub const BLUE: u8 = 111;
@@ -27,10 +27,73 @@ pub fn keywords(lang: &str) -> &'static [&'static str] {
     }
 }
 
-pub fn spans<'a>(lang: &str, mut s: &'a str, mut emit: impl FnMut(&'a str, u8)) {
-    if lang == "YAML" {
-        return Yaml::default().spans(s, emit);
+#[derive(Clone, PartialEq, Eq)]
+pub enum State {
+    Plain(&'static str),
+    Yaml(yaml::Yaml),
+    Database(database::Query),
+}
+
+impl State {
+    fn new(lang: &'static str) -> Self {
+        match lang {
+            "YAML" => Self::Yaml(yaml::Yaml::default()),
+            "SQL" | "PostgreSQL" | "MongoDB" => {
+                Self::Database(database::Query::new(lang == "MongoDB"))
+            }
+            _ => Self::Plain(lang),
+        }
     }
+
+    pub fn spans<'a>(&mut self, line: &'a str, emit: impl FnMut(&'a str, u8)) {
+        match self {
+            Self::Plain(lang) => plain_spans(lang, line, emit),
+            Self::Yaml(yaml) => yaml.spans(line, emit),
+            Self::Database(query) => query.spans(line, emit),
+        }
+    }
+}
+
+// Cache only lines that change the highlighting state across a line break.
+#[derive(Default)]
+pub struct Cache {
+    scanned: usize,
+    changes: Vec<(usize, State)>,
+}
+
+impl Cache {
+    pub fn invalidate(&mut self, first: usize) {
+        self.scanned = self.scanned.min(first);
+        self.changes
+            .truncate(self.changes.partition_point(|(row, _)| *row < first));
+    }
+
+    pub fn before(&mut self, lang: &'static str, lines: &[String], top: usize) -> State {
+        let initial = State::new(lang);
+        if matches!(initial, State::Plain(_)) {
+            return initial;
+        }
+        let end = self.changes.partition_point(|(row, _)| *row < top);
+        let mut state = self.changes[..end]
+            .last()
+            .map_or(initial, |(_, state)| state.clone());
+        for (row, line) in lines.iter().take(top).enumerate().skip(self.scanned) {
+            let previous = state.clone();
+            state.spans(line, |_, _| {});
+            if state != previous {
+                self.changes.push((row, state.clone()));
+            }
+        }
+        self.scanned = self.scanned.max(top.min(lines.len()));
+        state
+    }
+}
+
+pub fn spans<'a>(lang: &'static str, s: &'a str, emit: impl FnMut(&'a str, u8)) {
+    State::new(lang).spans(s, emit);
+}
+
+fn plain_spans<'a>(lang: &str, mut s: &'a str, mut emit: impl FnMut(&'a str, u8)) {
     if lang == "Text" {
         emit(s, TEXT);
         return;
