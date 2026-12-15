@@ -337,7 +337,7 @@ impl App {
             if !reading_help {
                 b.follow(height, w - code);
             }
-            let mut yaml = b.yaml_at_top();
+            let mut syntax = b.syntax_at_top();
             let analysis = (!self.insert && self.settings.0["highlight_unused"] != false)
                 .then(|| b.analysis());
             for (row, line) in b.lines.iter().enumerate().skip(b.top).take(height) {
@@ -463,11 +463,7 @@ impl App {
                         pos += c.len_utf8()
                     }
                 };
-                if let Some(state) = &mut yaml {
-                    state.spans(line, draw_token);
-                } else {
-                    spans(b.lang(), line, draw_token);
-                }
+                syntax.spans(line, draw_token);
                 if col >= b.left
                     && col < b.left + w - code
                     && selection.is_some_and(|r| r.contains(&character))

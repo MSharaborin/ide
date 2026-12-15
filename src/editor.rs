@@ -79,7 +79,7 @@ enum DiskState {
 
 pub struct Buffer {
     analysis: std::cell::OnceCell<crate::analysis::Index>,
-    yaml: crate::syntax::YamlCache,
+    syntax: crate::syntax::Cache,
     pub path: PathBuf,
     pub changed: std::time::Instant,
     pub last_save: Option<std::time::Instant>,
@@ -160,7 +160,7 @@ impl Buffer {
             .collect();
         Self {
             analysis: Default::default(),
-            yaml: Default::default(),
+            syntax: Default::default(),
             path: path.into(),
             changed: std::time::Instant::now(),
             last_save: None,
@@ -250,7 +250,7 @@ impl Buffer {
     }
     pub fn rename(&mut self, path: PathBuf) {
         self.analysis.take();
-        self.yaml = Default::default();
+        self.syntax = Default::default();
         self.path = path;
         self.diagnostics.clear();
     }
@@ -380,7 +380,7 @@ impl Buffer {
     }
     fn swap(&mut self, c: Change) -> Change {
         self.analysis.take();
-        self.yaml.invalidate(c.start);
+        self.syntax.invalidate(c.start);
         self.anchor = None;
         let count = c.old.len();
         let old = self.lines.splice(c.start..c.start + c.count, c.old);
@@ -700,10 +700,11 @@ impl Buffer {
     pub fn toggle_comment(&mut self) -> io::Result<()> {
         let (marker, prefix) = match self.lang() {
             "Python" | "TOML" | "YAML" => ("#", "# "),
-            "Rust" => ("//", "// "),
+            "Rust" | "MongoDB" => ("//", "// "),
+            "SQL" | "PostgreSQL" => ("--", "-- "),
             _ => {
                 return Err(io::Error::other(
-                    "Комментарии доступны для Python, Rust, TOML и YAML",
+                    "Комментарии недоступны для этого типа файла",
                 ));
             }
         };
@@ -906,8 +907,8 @@ impl Buffer {
         }
         false
     }
-    pub fn yaml_at_top(&mut self) -> Option<crate::syntax::Yaml> {
-        (self.lang() == "YAML").then(|| self.yaml.before(&self.lines, self.top))
+    pub fn syntax_at_top(&mut self) -> crate::syntax::State {
+        self.syntax.before(self.lang(), &self.lines, self.top)
     }
 
     pub fn lang(&self) -> &'static str {
@@ -918,9 +919,8 @@ impl Buffer {
             Some(ext) if ext.eq_ignore_ascii_case("yml") || ext.eq_ignore_ascii_case("yaml") => {
                 "YAML"
             }
-            Some("json") => "JSON",
             Some("md" | "markdown") => "Markdown",
-            _ => "Text",
+            _ => crate::syntax::database::language(&self.path).unwrap_or("Text"),
         }
     }
 }

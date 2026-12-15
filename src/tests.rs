@@ -1826,8 +1826,7 @@ fn yaml_viewport_follows_edits_and_comments() {
         b.top = 1;
         let color = |b: &mut Buffer| {
             let mut result = None;
-            b.yaml_at_top()
-                .unwrap()
+            b.syntax_at_top()
                 .spans(&b.lines[b.top], |_, c| result = Some(c));
             result
         };
@@ -1838,6 +1837,66 @@ fn yaml_viewport_follows_edits_and_comments() {
         b.undo();
         assert_eq!(color(&mut b), Some(syntax::GREEN));
     }
+}
+
+#[test]
+fn database_extensions_and_line_comments() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("query.sql");
+    fs::write(&path, "  first\n  second").unwrap();
+    let mut b = Buffer::load(&path).unwrap();
+    for (name, language, marker) in [
+        ("report.SQL", "SQL", "--"),
+        ("report.pg.sql", "PostgreSQL", "--"),
+        ("query.PgSQL", "PostgreSQL", "--"),
+        ("schema.psql", "PostgreSQL", "--"),
+        ("schema.postgres", "PostgreSQL", "--"),
+        ("query.mongodb.js", "MongoDB", "//"),
+        ("query.mongo.json", "MongoDB", "//"),
+        ("query.MONGO", "MongoDB", "//"),
+        ("query.mongosh", "MongoDB", "//"),
+        ("query.mql", "MongoDB", "//"),
+    ] {
+        b.rename(dir.path().join(name));
+        assert_eq!(b.lang(), language);
+        b.anchor = Some(Selection::Lines(1));
+        b.toggle_comment().unwrap();
+        assert_eq!(b.lines[1], format!("  {marker} second"));
+        b.toggle_comment().unwrap();
+        assert_eq!(b.lines, ["  first", "  second"]);
+    }
+    b.rename(dir.path().join("config.json"));
+    assert_eq!(b.lang(), "JSON");
+    b.rename(dir.path().join("app.js"));
+    assert_eq!(b.lang(), "Text");
+}
+
+#[test]
+fn query_scrolling_edits_and_undo_restore_multiline_state() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("example.sql");
+    fs::write(
+        &path,
+        "$body$\nSELECT\n$body$;\n/* outer\n/* inner */\nSELECT\n*/\nSELECT",
+    )
+    .unwrap();
+    let mut b = Buffer::load(&path).unwrap();
+    let color = |b: &mut Buffer, top| {
+        b.top = top;
+        let mut result = None;
+        b.syntax_at_top()
+            .spans(&b.lines[top], |_, c| result = Some(c));
+        result
+    };
+    assert_eq!(color(&mut b, 7), Some(syntax::PURPLE));
+    assert_eq!(color(&mut b, 5), Some(syntax::DIM));
+    assert_eq!(color(&mut b, 1), Some(syntax::GREEN));
+    b.toggle_comment().unwrap();
+    assert_eq!(color(&mut b, 1), Some(syntax::PURPLE));
+    b.undo();
+    assert_eq!(color(&mut b, 5), Some(syntax::DIM));
+    b.rename(dir.path().join("example.mongo"));
+    assert_eq!(color(&mut b, 5), Some(syntax::TEXT));
 }
 
 #[test]

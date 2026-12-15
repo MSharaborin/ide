@@ -1051,6 +1051,29 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
             assert 'Нет обращений' not in s.read(.02)
             s.send('jj')
             s.wait('переменная title')
+        elif what == 'database':
+            for name, lang, marker, line, colors in [
+                ('query.sql', 'SQL', '--', "SeLeCt count(*) FROM users WHERE id = 42; -- note",
+                 [(141, 'SeLeCt'), (111, 'count'), (215, '42'), (103, '-- note')]),
+                ('report.pgsql', 'PostgreSQL', '--', "SELECT $1::jsonb ->> 'имя' AS name",
+                 [(215, '$1'), (117, '::'), (117, 'jsonb'), (117, '->>'), (150, "'имя'")]),
+                ('users.mongodb.js', 'MongoDB', '//', 'db.users.aggregate([{ $match: { age: { $gt: 18 } } }])',
+                 [(141, 'db'), (111, 'aggregate'), (141, '$match'), (117, 'age'), (141, '$gt')]),
+                ('pipeline.mongo.json', 'MongoDB', '//', '[{"$group": {"_id": "$city"}}]',
+                 [(141, '"$group"'), (117, '"_id"'), (117, '"$city"')]),
+            ]:
+                file = root/name
+                file.write_text(line + '\n')
+                s.send(f' ff{name}\r')
+                s.wait(f'{lang}  UTF-8')
+                s.wait(line)
+                for color, token in colors:
+                    pattern = fr'38;5;{color};48;5;\d+m'.encode() + re.escape(token.encode())
+                    assert re.search(pattern, s.screen), (name, token)
+                s.send('\x1f\x13')
+                assert file.read_text() == f'{marker} {line}\n'
+                s.send('gcc\x13')
+                assert file.read_text() == line + '\n'
         elif what == 'yaml':
             for name in ['config.yml', 'deploy.yaml']:
                 file = root/name
@@ -1586,7 +1609,7 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
 
 
 if __name__ == '__main__':
-    for what in (sys.argv[1:] or ['memory','shell','projects','sessions','project-search','text-search','explorer-search','file-copy','settings','resize','help','code-tools','yaml','words','external-edit','editor-copy','line-edit','auto-pairs','completion','edit','mouse','tabs','tab-search','no-git','git-init','git-preview','git-review','git-explorer','git-tree','git-commit','log-copy','python-project','python-dap','python-tty','python-steps','rust']):
+    for what in (sys.argv[1:] or ['memory','shell','projects','sessions','project-search','text-search','explorer-search','file-copy','settings','resize','help','code-tools','yaml','database','words','external-edit','editor-copy','line-edit','auto-pairs','completion','edit','mouse','tabs','tab-search','no-git','git-init','git-preview','git-review','git-explorer','git-tree','git-commit','log-copy','python-project','python-dap','python-tty','python-steps','rust']):
         with tempfile.TemporaryDirectory() as d:
             project = Path(d) / 'project'
             project.mkdir()

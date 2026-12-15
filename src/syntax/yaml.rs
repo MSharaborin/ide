@@ -7,37 +7,6 @@ pub struct Yaml {
     quote: Option<char>,
 }
 
-// Save transitions only. Most YAML lines start and finish in the same state.
-#[derive(Default)]
-pub struct YamlCache {
-    scanned: usize,
-    changes: Vec<(usize, Yaml)>,
-}
-
-impl YamlCache {
-    pub fn invalidate(&mut self, first: usize) {
-        self.scanned = self.scanned.min(first);
-        self.changes
-            .truncate(self.changes.partition_point(|(row, _)| *row < first));
-    }
-
-    pub fn before(&mut self, lines: &[String], top: usize) -> Yaml {
-        let end = self.changes.partition_point(|(row, _)| *row < top);
-        let mut state = self.changes[..end]
-            .last()
-            .map_or_else(Yaml::default, |&(_, state)| state);
-        for (row, line) in lines.iter().take(top).enumerate().skip(self.scanned) {
-            let previous = state;
-            state.spans(line, |_, _| {});
-            if state != previous {
-                self.changes.push((row, state));
-            }
-        }
-        self.scanned = self.scanned.max(top.min(lines.len()));
-        state
-    }
-}
-
 fn separator(s: &str, flow: bool) -> bool {
     s.strip_prefix(':').is_some_and(|tail| {
         tail.is_empty()
