@@ -211,6 +211,7 @@ impl App {
             .is_some_and(|p| matches!(p.ask, Ask::Explorer));
         if side > 0 && !finding_file {
             let sources = self.settings.sources(&self.tree.root);
+            let test_roots = self.test_roots();
             let focused = self.focus == Focus::Tree;
             let mut header = if self.tree.marked.is_empty() {
                 "  PROJECT".to_string()
@@ -242,6 +243,7 @@ impl App {
                     let selected = i == self.tree.index;
                     let marked = self.tree.marked.contains(p);
                     let source = *d && sources.contains(p);
+                    let tests = *d && test_roots.contains(p);
                     let mark = if *d {
                         if self.tree.open.contains(p) {
                             "▾"
@@ -257,10 +259,10 @@ impl App {
                         0,
                         y,
                         side - 1,
-                        if source {
-                            CYAN
-                        } else if marked {
+                        if tests || marked {
                             GREEN
+                        } else if source {
+                            CYAN
                         } else if *d {
                             BLUE
                         } else {
@@ -268,7 +270,7 @@ impl App {
                         },
                         if selected && focused { SELECT } else { BAR },
                         &format!(
-                            "{}{}{} {}",
+                            "{}{}{} {}{}",
                             if source {
                                 "◆"
                             } else if *d {
@@ -280,6 +282,7 @@ impl App {
                             },
                             "  ".repeat(*depth),
                             mark,
+                            if tests { "[T] " } else { "" },
                             p.file_name().unwrap().to_string_lossy()
                         ),
                     );
@@ -677,7 +680,7 @@ impl App {
                 " ← → раздел   ↑ ↓ прокрутка   PgUp/PgDn листать   Home/End   Esc назад"
             }
         } else if self.focus == Focus::Tree {
-            " / поиск файла   S Source   Space p v venv   v отметить   y копировать   p вставить   a файл   A папка   r имя   D удалить   Space h помощь"
+            " / поиск файла   S Source   T тесты   Space p v venv   v отметить   y копировать   p вставить   a файл   A папка   r имя   D удалить   Space h помощь"
         } else if self.panel == Some(Panel::Git) && self.focus == Focus::Panel {
             " o редактировать  c коммит  s переключить  a stage  u unstage  i init/origin  0 все  1 Staged  2 Unstaged  3 Untracked  h история"
         } else if self.focus == Focus::Panel
@@ -772,6 +775,8 @@ impl App {
                     ),
                 )
             }
+        } else if self.prefix == " r" {
+            s.line(h - 1, BLUE, BG, " Space r   r запуск   s стоп   Тесты · a все   f файл   t под курсором   l повторить");
         } else if !self.prefix.is_empty() {
             s.line(h - 1, BLUE, BG, &self.prefix.replace(' ', " Space "))
         } else if !self.message.is_empty() {

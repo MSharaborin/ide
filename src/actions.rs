@@ -522,6 +522,7 @@ impl App {
             " o" => self.open_menu(),
             " pv" => self.choose_venv(),
             " ps" => self.toggle_source(false)?,
+            " pt" => self.toggle_test_root()?,
             " pr" => self.toggle_source(true)?,
             "gd" if self.view == View::File => self.go_definition()?,
             "[d" | "]d" if self.view == View::File => self.next_diagnostic(seq.starts_with(']')),
@@ -560,6 +561,10 @@ impl App {
             " q" => self.close(false, false),
             " Q" => self.request_close_others()?,
             " rr" => self.launch(false)?,
+            " ra" => self.run_tests(test_run::Scope::All)?,
+            " rf" => self.run_tests(test_run::Scope::File)?,
+            " rt" => self.run_tests(test_run::Scope::Cursor)?,
+            " rl" => self.run_tests(test_run::Scope::Last)?,
             " rs" | " ds" => self.stop()?,
             " dd" => self.launch(true)?,
             " db" => self.breakpoint()?,
@@ -872,6 +877,7 @@ impl App {
         let row = self.tree.rows.get(self.tree.index).map(|r| r.0.clone());
         match key {
             Ch('S') => self.toggle_source(false)?,
+            Ch('T') => self.toggle_test_root()?,
             Ch('v') => self.tree.mark()?,
             Ch('y') | Ctrl('c') => {
                 self.tree.copy()?;

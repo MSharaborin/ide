@@ -67,6 +67,7 @@ name = "ide"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "proc-macro2",
  "regex",
  "serde_json",
  "tempfile",

@@ -92,7 +92,7 @@ class Session:
 def test(root, what):
     settings = root.parent / '.config/ide/settings.json'
     # Measure the standalone editor and exercise the built-in analysis in isolation.
-    if what in ('memory', 'code-tools'):
+    if what in ('memory', 'code-tools', 'test-python', 'test-rust'):
         settings.parent.mkdir(parents=True)
         settings.write_text(json.dumps({'lsp': {'enabled': False}, 'ruff': {'on_save': False}}))
     if what == 'settings':
@@ -179,6 +179,37 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
         settings.write_text(json.dumps({'lsp': {'enabled': False},
                                         'tools': {'debugpy_adapter': str(adapter)}}))
     extra_env = {}
+    if what == 'test-python':
+        extra_env['PYTEST_DISABLE_PLUGIN_AUTOLOAD'] = '1'
+        env = root.parent / 'test-env'
+        subprocess.run([sys.executable, '-m', 'venv', '--system-site-packages', '--without-pip', env], check=True)
+        (root/'tests').mkdir()
+        (root/'tests/test_default.py').write_text('def test_default(): pass\n')
+        folder = root/'other tests'
+        folder.mkdir()
+        (root/'src/fixture_module.py').write_text('VALUE = 42\n')
+        (folder/'test_one.py').write_text(
+            'import os, sys, pytest\nfrom fixture_module import VALUE\n\n'
+            'class TestDemo:\n'
+            '    @pytest.mark.parametrize("i", [1, 2])\n'
+            '    def test_selected(self, i):\n'
+            '        assert VALUE == 42\n'
+            '        assert os.path.samefile(sys.prefix, os.environ["VIRTUAL_ENV"])\n'
+            '    def test_other(self): pass\n')
+        (folder/'test_two.py').write_text('def test_extra(): pass\n')
+    if what == 'test-rust':
+        with (root/'Cargo.toml').open('a') as manifest:
+            manifest.write('\n[[test]]\nname="custom_suite"\npath="qa/custom.rs"\n')
+        (root/'qa').mkdir()
+        (root/'qa/custom.rs').write_text('#[test] fn custom_test() {}\n')
+        (root/'tests').mkdir()
+        (root/'tests/first.rs').write_text(
+            'mod a {\n    #[test]\n    fn same() {\n        assert!(true);\n    }\n}\n'
+            'mod b { #[test] fn same() {} }\n')
+        (root/'tests/second.rs').write_text('#[test] fn extra() {}\n')
+        (root/'src/main.rs').write_text('mod unit;\nfn main() {}\n')
+        (root/'src/unit.rs').write_text(
+            '#[cfg(test)]\nmod nested {\n    #[test]\n    fn one() {}\n    #[test] fn two() {}\n}\n')
     if what == 'log-copy':
         # Capture pbcopy input without replacing the user's clipboard.
         clipboard = root.parent / 'clipboard'
@@ -192,7 +223,74 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
         (root/'src/main.rs').write_text('fn main() { let n: u16 = "wrong"; }\n')
     s = Session(root, controlling=what in ('python-tty', 'python-steps'), extra_env=extra_env)
     try:
-        if what == 'log-copy':
+        if what == 'test-python':
+            s.send(' rl')
+            s.wait('ещё не запускали тесты')
+            s.send(' pv../test-env\r')
+            s.wait('Py ▾ test-env')
+            s.send(' ffdemo.py\r ra')
+            s.wait('exit code 0', 15)
+            s.wait('1 passed')
+            s.send('\x1bEkkkkT')
+            s.wait('[T] other tests')
+            s.send('jS')
+            s.wait('Source Root добавлен')
+            config = json.loads((root/'.ide/project.json').read_text())
+            assert config['test_roots'] == ['other tests'] and config['source_roots'] == ['src']
+            s.close()
+            s = Session(root, extra_env=extra_env)
+            s.wait('[T] other tests')
+            s.send(' fftest_one.py\r ra')
+            s.wait('exit code 0', 15)
+            s.wait('4 passed')
+            s.send(' rf')
+            s.wait('exit code 0', 15)
+            s.wait('3 passed')
+            s.send('jjjjjj rt')
+            s.wait('exit code 0', 15)
+            s.wait('2 passed')
+            s.send(' fftest_two.py\r rl')
+            s.wait('exit code 0', 15)
+            s.wait('2 passed')
+            s.wait('TestDemo::test_selected')
+            s.send(' rt')
+            s.wait('exit code 0', 15)
+            s.wait('1 passed')
+            s.send('0i#\x1b rt')
+            s.wait('Поставьте курсор на тест')
+            assert (folder/'test_two.py').read_text().startswith('#def test_extra')
+            s.send('u rl')
+            s.wait('exit code 0', 15)
+            s.wait('test_two.py::test_extra PASSED')
+        elif what == 'test-rust':
+            s.send(' fffirst.rs\r ra')
+            s.wait('exit code 0', 25)
+            s.wait('test extra ... ok')
+            s.send(' rf')
+            s.wait('exit code 0', 15)
+            s.wait('2 passed')
+            s.send('jjj rt')
+            s.wait('exit code 0', 15)
+            s.wait('test a::same ... ok')
+            s.wait('1 filtered out')
+            s.send(' ffunit.rs\r rl')
+            s.wait('exit code 0', 15)
+            s.wait('test a::same ... ok')
+            s.send(' rf')
+            s.wait('exit code 0', 15)
+            s.wait('test unit::nested::one ... ok')
+            s.wait('2 passed')
+            s.send('jj rt')
+            s.wait('exit code 0', 15)
+            s.wait('test unit::nested::one ... ok')
+            s.wait('1 filtered out')
+            s.send('\x1bEkkkkkkkk pt')
+            s.wait('[T] qa')
+            s.send(' ra')
+            s.wait('exit code 0', 15)
+            s.wait('test custom_test ... ok')
+            assert 'test extra ... ok' not in s.read(.02)
+        elif what == 'log-copy':
             def position(prefix):
                 match = re.search(rb'\x1b\[(\d+);(\d+)H\x1b\[[\d;]+m' + re.escape(prefix.encode()), s.screen)
                 assert match, (prefix, s.read(.01))

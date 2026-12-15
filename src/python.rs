@@ -42,7 +42,7 @@ fn valid(dir: &Path) -> bool {
 }
 
 impl Settings {
-    fn project_value(&self, root: &Path, key: &str) -> &Value {
+    pub(crate) fn project_value(&self, root: &Path, key: &str) -> &Value {
         self.1
             .as_ref()
             .filter(|(dir, _)| dir == root)

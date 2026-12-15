@@ -291,6 +291,16 @@ impl App {
         }
         Ok(())
     }
+    pub fn cargo_project_dir(&self, path: &Path) -> Option<PathBuf> {
+        let root = &self.tree.root;
+        path.ancestors()
+            .skip(1)
+            .take_while(|p| p.starts_with(root))
+            .find(|p| p.join("Cargo.toml").is_file())
+            .or_else(|| root.join("Cargo.toml").is_file().then_some(root.as_path()))
+            .map(Path::to_owned)
+    }
+
     pub fn launch(&mut self, debug: bool) -> io::Result<()> {
         if self.view != View::File {
             return Err(io::Error::other("Для запуска перейдите во вкладку файла"));
@@ -329,14 +339,9 @@ impl App {
                 Job::spawn(&mut cmd, Kind::Run, root)?
             });
         } else {
-            self.cargo_dir = path
-                .ancestors()
-                .skip(1)
-                .take_while(|p| p.starts_with(root))
-                .find(|p| p.join("Cargo.toml").is_file())
-                .or_else(|| root.join("Cargo.toml").is_file().then_some(root.as_path()))
-                .ok_or_else(|| io::Error::other("Нет Cargo.toml или активного .py"))?
-                .into();
+            self.cargo_dir = self
+                .cargo_project_dir(&path)
+                .ok_or_else(|| io::Error::other("Нет Cargo.toml или активного .py"))?;
             self.job = Some(Job::spawn(
                 Command::new(self.settings.tool("cargo").unwrap_or("cargo")).args([
                     "metadata",
@@ -485,6 +490,12 @@ impl App {
                     let Some(code) = job.finished()? else { break };
                     let job = self.job.take().unwrap();
                     match job.kind {
+                        Kind::TestSelection => {
+                            if let Err(e) = self.finish_test_selection(code, job.cancelled) {
+                                self.log.push(&e.to_string());
+                                return Err(e);
+                            }
+                        }
                         Kind::Dap
                             if !job.cancelled && code != 0 && self.debug.fallback.is_some() =>
                         {

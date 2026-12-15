@@ -1652,3 +1652,35 @@ fn git_folder_before_first_commit_and_renamed_paths() {
     );
     assert!(!dir.join("sub/a").exists());
 }
+
+#[test]
+fn test_directories_are_project_local_and_independent_from_sources() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    for path in ["qa", "tests"] {
+        fs::create_dir(root.join(path)).unwrap();
+    }
+    let mut app = App::new(root.to_owned()).unwrap();
+    for key in "STj pt".chars() {
+        press(&mut app, Key::Ch(key));
+    }
+    assert_eq!(app.test_roots(), [root.join("qa"), root.join("tests")]);
+    assert_eq!(app.settings.sources(root), [root.join("qa")]);
+    let mut reopened = App::new(root.to_owned()).unwrap();
+    reopened.reload_project_config().unwrap();
+    assert_eq!(reopened.test_roots(), app.test_roots());
+    press(&mut reopened, Key::Ch('T'));
+    assert_eq!(reopened.test_roots(), [root.join("tests")]);
+    assert_eq!(reopened.settings.sources(root), [root.join("qa")]);
+    let config = root.join(".ide/project.json");
+    for invalid in [
+        json!("qa"),
+        json!(["../outside"]),
+        json!(["/absolute"]),
+        json!([""]),
+    ] {
+        fs::write(&config, json!({"test_roots":invalid}).to_string()).unwrap();
+        assert!(reopened.reload_project_config().is_err());
+        assert_eq!(reopened.test_roots(), [root.join("tests")]);
+    }
+}

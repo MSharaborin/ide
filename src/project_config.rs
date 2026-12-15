@@ -41,6 +41,17 @@ fn parse(name: &str, text: &str) -> io::Result<Value> {
                 "В shared.json допустим только source_roots",
             ));
         }
+    } else if data.get("test_roots").is_some_and(|roots| {
+        !roots.as_array().is_some_and(|a| {
+            a.iter().all(|s| {
+                s.as_str()
+                    .is_some_and(|p| !p.is_empty() && relative(Path::new(p)))
+            })
+        })
+    }) {
+        return Err(io::Error::other(
+            "project.json · test_roots должен содержать относительные пути внутри проекта",
+        ));
     } else if !data["venv"].is_null() && !data["venv"].as_str().is_some_and(|s| !s.is_empty()) {
         return Err(io::Error::other(
             "project.json · venv должен быть путём или null",
@@ -117,8 +128,11 @@ impl App {
         }
         let next = Some((root.clone(), data));
         if self.settings.1 != next {
+            let old = (self.settings.sources(root), self.settings.venv(root));
             self.settings.1 = next;
-            self.reset_servers(false, true);
+            if old != (self.settings.sources(root), self.settings.venv(root)) {
+                self.reset_servers(false, true);
+            }
         }
         for name in [LOCAL, SHARED] {
             let path = self.tree.root.join(name);

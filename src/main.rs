@@ -23,6 +23,7 @@ mod settings;
 mod substitute;
 mod syntax;
 mod terminal;
+mod test_run;
 mod ui;
 mod workflow;
 
@@ -127,6 +128,7 @@ struct App {
     git: Git,
     log: Log,
     job: Option<Job>,
+    test_runs: test_run::Runs,
     debug: Debugger,
     raw: Vec<u8>,
     exe: Option<PathBuf>,
@@ -171,6 +173,7 @@ impl App {
             git,
             log: Log::default(),
             job: None,
+            test_runs: Default::default(),
             debug: Debugger::default(),
             raw: vec![],
             exe: None,

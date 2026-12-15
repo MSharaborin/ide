@@ -65,6 +65,7 @@ pub enum Kind {
     Run,
     Build,
     Metadata(bool),
+    TestSelection,
     Dap,
     LanguageServer,
     Ruff,
@@ -141,6 +142,7 @@ impl Job {
                 | Kind::Remotes
                 | Kind::Branches
                 | Kind::Metadata(_)
+                | Kind::TestSelection
                 | Kind::History(_)
                 | Kind::Files
                 | Kind::Diff => capture(out, &tx),
