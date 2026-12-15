@@ -1,0 +1,71 @@
+{
+  "auto_pairs": true,
+  "highlight_unused": true,
+  "layout": {
+    "debug_height": null,
+    "debug_variables_width": null,
+    "diff_left_width": null,
+    "git_files_width": null,
+    "git_height": null,
+    "help_height": null,
+    "output_height": null,
+    "sidebar_width": null
+  },
+  "lsp": {
+    "completion": true,
+    "diagnostics": true,
+    "enabled": true,
+    "idle_timeout": 60,
+    "rust_analyzer": {
+      "enabled": true,
+      "settings": {
+        "cachePriming": {
+          "enable": false
+        },
+        "cargo": {
+          "allTargets": false,
+          "buildScripts": {
+            "enable": false
+          },
+          "offline": true
+        },
+        "check": {
+          "workspace": false
+        },
+        "checkOnSave": false,
+        "lru": {
+          "capacity": 64
+        },
+        "numThreads": 2,
+        "procMacro": {
+          "enable": false
+        }
+      }
+    },
+    "ty": {
+      "enabled": true,
+      "settings": {
+        "diagnosticMode": "openFilesOnly"
+      }
+    }
+  },
+  "projects": {},
+  "ruff": {
+    "on_save": true,
+    "select": [
+      "F601",
+      "F821",
+      "F823"
+    ]
+  },
+  "tab_size": 4,
+  "tools": {
+    "cargo": null,
+    "debugpy_adapter": null,
+    "lldb_dap": null,
+    "python": null,
+    "ruff": null,
+    "rust_analyzer": null,
+    "ty": null
+  }
+}

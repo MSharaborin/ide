@@ -1,0 +1,1346 @@
+use super::*;
+use git::Action;
+use serde_json::json;
+use std::{
+    process::Command,
+    thread,
+    time::{Duration, Instant},
+};
+use tempfile::tempdir;
+
+#[test]
+fn unicode_history_and_disk_conflict() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("тест.py");
+    fs::write(&path, "ёж\r\n").unwrap();
+    let mut b = Buffer::load(&path).unwrap();
+    b.go(0, 1);
+    b.insert("中\nаб");
+    b.save().unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "ё中\r\nабж\r\n");
+    b.undo();
+    assert!(b.dirty());
+    assert_eq!(b.line(), "ёж");
+    b.redo();
+    assert!(!b.dirty());
+    b.query = Some(regex::Regex::new("中").unwrap());
+    assert!(b.find(false));
+    assert_eq!((b.y, b.x), (0, 1));
+    b.erase(true);
+    b.go(1, 0);
+    b.erase(true);
+    assert_eq!(b.line(), "中абж");
+    fs::write(&path, "external changes").unwrap();
+    assert!(b.save().is_err());
+    assert_eq!(fs::read_to_string(path).unwrap(), "external changes");
+}
+#[test]
+fn bounded_output() {
+    let mut l = Log::default();
+    for i in 0..5100 {
+        l.push(&i.to_string());
+    }
+    assert_eq!(l.lines.len(), 5000);
+    assert_eq!(l.lines.front().unwrap(), "100");
+    l.push(&"ф".repeat(1_100_000));
+    assert_eq!(l.lines.len(), 1);
+    assert_eq!(l.lines[0].len(), 2 * 1024 * 1024);
+}
+#[test]
+fn tree_lazy_and_filtered() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    for d in [
+        "target",
+        "node_modules",
+        ".git",
+        ".venv",
+        "__pycache__",
+        "src",
+    ] {
+        fs::create_dir(root.join(d)).unwrap();
+        fs::write(root.join(d).join("main.rs"), "").unwrap();
+    }
+    let mut t = Tree::new(root.into()).unwrap();
+    assert_eq!(t.rows.len(), 1);
+    t.toggle().unwrap();
+    assert_eq!(t.rows.len(), 2);
+    assert_eq!(t.files(), ["src/main.rs"]);
+    assert!(explorer::child(root, "../bad").is_err());
+}
+#[test]
+fn cargo_multiple_targets() {
+    let input = json!({"packages":[{"name":"tools","targets":[{"name":"tools","kind":["lib"]},{"name":"one","kind":["bin"]},{"name":"two","kind":["bin"]}]}]});
+    let bins = runner::binaries(input.to_string().as_bytes()).unwrap();
+    assert_eq!(
+        bins,
+        vec![
+            ("tools".into(), "one".into()),
+            ("tools".into(), "two".into())
+        ]
+    );
+}
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{:?}: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+fn configure(dir: &Path) {
+    for (name, value) in [
+        ("user.email", "ide@example.invalid"),
+        ("user.name", "Test"),
+        ("commit.gpgSign", "false"),
+        ("core.hooksPath", "/dev/null"),
+    ] {
+        git(dir, &["config", "--local", name, value]);
+    }
+}
+fn drain(a: &mut App) {
+    let start = Instant::now();
+    while a.git.job.is_some() || a.job.is_some() {
+        assert!(start.elapsed() < Duration::from_secs(12), "job timeout");
+        a.tick().unwrap();
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+fn action(a: &mut App, act: Action) {
+    a.git_action(act).unwrap();
+    drain(a);
+    assert!(
+        !a.git
+            .log
+            .lines
+            .iter()
+            .any(|l| l.starts_with("fatal:") || l.starts_with("error:")),
+        "{:?}",
+        a.git.log.lines
+    );
+}
+#[test]
+fn git_local_roundtrip() {
+    let temp = tempdir().unwrap();
+    let root = temp.path().join("checkout");
+    git(temp.path(), &["init", "--bare", "-b", "main", "remote.git"]);
+    git(temp.path(), &["clone", "remote.git", "checkout"]);
+    configure(&root);
+    let path = root.join("file name.py");
+    fs::write(&path, "print(123)\n").unwrap();
+    let mut app = App::new(root.clone()).unwrap();
+    drain(&mut app);
+    assert_eq!(app.git.branch, "main");
+    assert_eq!(app.git.files[0].status, "??");
+    action(&mut app, Action::History(0));
+    assert!(app.git.history.as_ref().unwrap().commits.is_empty());
+    press(&mut app, Key::Esc);
+    action(&mut app, Action::Diff(false));
+    assert!(app.view == View::Diff);
+    assert_eq!(
+        app.git.diff.as_ref().unwrap().rows[1]
+            .right
+            .as_ref()
+            .unwrap()
+            .1,
+        "print(123)"
+    );
+    action(&mut app, Action::Toggle);
+    assert!(app.git.files[0].staged());
+    action(&mut app, Action::Toggle);
+    assert!(!app.git.files[0].staged());
+    action(&mut app, Action::Toggle);
+    action(&mut app, Action::Diff(true));
+    assert!(app.git.diff.as_ref().unwrap().source.version == diff::Version::Index);
+    action(&mut app, Action::Commit("initial".into()));
+    assert!(app.git.files.is_empty());
+    action(&mut app, Action::Push);
+    action(&mut app, Action::Create("test".into()));
+    assert_eq!(app.git.branch, "test");
+    action(&mut app, Action::Branches);
+    assert!(
+        app.prompt
+            .take()
+            .unwrap()
+            .items
+            .contains(&"main".to_owned())
+    );
+    action(&mut app, Action::Switch("main".into()));
+    assert_eq!(app.git.branch, "main");
+    git(temp.path(), &["clone", "remote.git", "second"]);
+    let second = temp.path().join("second");
+    configure(&second);
+    fs::write(second.join("file name.py"), "print(456)\n").unwrap();
+    git(&second, &["commit", "-am", "update"]);
+    git(&second, &["push"]);
+    app.open(&path).unwrap();
+    action(&mut app, Action::Pull);
+    assert_eq!(app.tabs[0].line(), "print(456)");
+    app.tabs[0].insert("#");
+    assert!(app.git_action(Action::Switch("test".into())).is_err());
+}
+#[test]
+fn stop_process_group() {
+    let d = tempdir().unwrap();
+    let mut a = App::new(d.path().into()).unwrap();
+    a.job = Some(Job::spawn(Command::new("sleep").arg("60"), runner::Kind::Run, d.path()).unwrap());
+    a.stop().unwrap();
+    drain(&mut a);
+    assert!(a.log.lines.back().unwrap().ends_with("-1"));
+}
+#[test]
+fn dap_transport_and_steps() {
+    let d = tempdir().unwrap();
+    let mut job = Job::spawn(&mut Command::new("cat"), runner::Kind::Dap, d.path()).unwrap();
+    let mut dbg = Debugger::default();
+    let mut log = Log::default();
+    let path = d.path().join("пример.rs");
+    let points = debug::Points::from([(path.clone(), vec![2])]);
+    let read = |job: &Job| {
+        let runner::Msg::Packet(p) = job.rx.recv_timeout(Duration::from_secs(2)).unwrap() else {
+            panic!("missing packet")
+        };
+        p
+    };
+    dbg.receive(
+        &mut job,
+        json!({"event":"initialized","type":"event"}),
+        &points,
+        &mut log,
+    )
+    .unwrap();
+    let request = read(&job);
+    assert_eq!(request["arguments"]["breakpoints"][0]["line"], 3);
+    assert_eq!(read(&job)["command"], "configurationDone");
+    for step in [
+        "next",
+        "stepIn",
+        "stepOut",
+        "continue",
+        "stepBack",
+        "reverseContinue",
+    ] {
+        if step == "stepBack" {
+            dbg.receive(
+                &mut job,
+                json!({"type":"event","event":"capabilities",
+                "body":{"capabilities":{"supportsStepBack":true}}}),
+                &points,
+                &mut log,
+            )
+            .unwrap();
+        }
+        dbg.receive(
+            &mut job,
+            json!({"type":"event","event":"stopped","body":{"threadId":42}}),
+            &points,
+            &mut log,
+        )
+        .unwrap();
+        let trace = read(&job);
+        assert_eq!(trace["command"], "stackTrace");
+        dbg.receive(&mut job,json!({"type":"response","command":"stackTrace","request_seq":trace["seq"],"body":{"stackFrames":[{"id":7,"line":3,"name":"main","source":{"path":path}}]}}),&points,&mut log).unwrap();
+        assert_eq!(dbg.pause().location, Some((path.clone(), 2)));
+        assert_eq!(read(&job)["arguments"]["frameId"], 7);
+        dbg.step(&mut job, step).unwrap();
+        let request = read(&job);
+        assert_eq!(request["command"], step);
+        assert_eq!(request["arguments"]["threadId"], 42);
+        assert!(!dbg.paused);
+        if step == "reverseContinue" {
+            let result = dbg.receive(
+                &mut job,
+                json!({"type":"response","command":step,
+                "request_seq":request["seq"], "success":false, "message":"cannot rewind"}),
+                &points,
+                &mut log,
+            );
+            assert!(result.unwrap_err().to_string().contains("cannot rewind"));
+            assert!(dbg.paused);
+            assert_eq!(dbg.pause().location, Some((path.clone(), 2)));
+        }
+    }
+}
+
+#[test]
+fn breakpoint_navigation_wraps_across_open_tabs() {
+    let d = tempdir().unwrap();
+    let mut app = App::new(d.path().into()).unwrap();
+    for name in ["first.py", "second.py"] {
+        let path = d.path().join(name);
+        fs::write(&path, "a = 1\nb = 2\nprint(a + b)\n").unwrap();
+        app.open(&path).unwrap();
+    }
+    assert!(app.jump_breakpoint(true).is_err());
+    app.tabs[0].points.extend([0, 2]);
+    app.tabs[1].points.insert(1);
+    for (forward, tab, row) in [
+        (true, 1, 1),
+        (true, 0, 0),
+        (true, 0, 2),
+        (false, 0, 0),
+        (false, 1, 1),
+    ] {
+        app.jump_breakpoint(forward).unwrap();
+        assert_eq!((app.tab, app.tabs[app.tab].y), (tab, row));
+    }
+}
+
+#[test]
+fn incremental_stdout() {
+    let mut log = Log::default();
+    log.append("вы");
+    assert_eq!(log.lines[0], "вы");
+    log.append("вод\r\nтест");
+    log.append(" 2\n");
+    assert_eq!(log.lines, ["вывод", "тест 2"]);
+}
+
+#[test]
+fn literal_file_search_wraps_in_both_directions() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("тест.py");
+    fs::write(&path, "Я+1 и я+1\nя1\nя+1").unwrap();
+    let mut app = App::new(dir.path().into()).unwrap();
+    app.open(&path).unwrap();
+    app.begin_search(false);
+    app.handle(Key::Paste("я+1".into())).unwrap();
+    assert_eq!(app.search.as_ref().unwrap().hits.len(), 3);
+    app.handle(Key::Enter).unwrap();
+    for (key, row, col) in [('N', 2, 0), ('n', 0, 0), ('n', 0, 6), ('N', 0, 0)] {
+        app.handle(Key::Ch(key)).unwrap();
+        assert_eq!((app.tabs[0].y, app.tabs[0].x), (row, col));
+    }
+    app.handle(Key::Esc).unwrap();
+    assert!(app.tabs[0].query.is_none());
+    app.begin_search(false);
+    app.handle(Key::Paste("Я+1".into())).unwrap();
+    assert_eq!(app.search.as_ref().unwrap().hits.len(), 1);
+}
+
+#[test]
+fn copy_does_not_replace_existing_files_or_follow_links() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let src = root.join("копия.bin");
+    fs::write(&src, [0, 255, 1]).unwrap();
+    fs::write(root.join("копия copy.bin"), "original").unwrap();
+    let mut tree = Tree::new(root.into()).unwrap();
+    tree.select(&src);
+    tree.copy().unwrap();
+    tree.paste(false).unwrap();
+    assert_eq!(
+        fs::read(root.join("копия copy 2.bin")).unwrap(),
+        [0, 255, 1]
+    );
+    assert_eq!(fs::read(root.join("копия copy.bin")).unwrap(), b"original");
+    fs::remove_file(&src).unwrap();
+    std::os::unix::fs::symlink(root.join("копия copy.bin"), &src).unwrap();
+    assert!(tree.paste(true).is_err());
+}
+
+fn review_fixture() -> (tempfile::TempDir, App, PathBuf, String) {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    git(dir, &["init", "-b", "main"]);
+    configure(dir);
+    let path = dir.join("файл с пробелами.txt");
+    let base = (1..=24)
+        .map(|i| format!("line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(&path, &base).unwrap();
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "-m", "Первый коммит"]);
+    let mut a = App::new(dir.into()).unwrap();
+    drain(&mut a);
+    (temp, a, path, base)
+}
+
+fn press(a: &mut App, key: Key) {
+    a.handle(key).unwrap();
+    drain(a);
+}
+
+#[test]
+fn diff_accept_discard_and_unstage_independent_hunks() {
+    let (_temp, mut a, path, base) = review_fixture();
+    let first = base.replace("line 2\n", "первая\n");
+    let second = base.replace("line 24", "последняя");
+    let both = first.replace("line 24", "последняя");
+    fs::write(&path, &both).unwrap();
+    a.open(&path).unwrap();
+    action(&mut a, Action::Status);
+    press(&mut a, Key::Enter);
+    assert!(a.view == View::Diff);
+    assert_eq!(a.git.diff.as_ref().unwrap().hunks.len(), 2);
+    press(&mut a, Key::Ch(']'));
+    press(&mut a, Key::Ch('a'));
+    assert_eq!(
+        git(&a.tree.root, &["show", ":файл с пробелами.txt"]),
+        second
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), both);
+    assert_eq!(a.git.diff.as_ref().unwrap().hunks.len(), 1);
+    press(&mut a, Key::Mouse(14, 2, 0));
+    press(&mut a, Key::Ch('n'));
+    assert_eq!(fs::read_to_string(&path).unwrap(), both);
+    press(&mut a, Key::Ch('x'));
+    press(&mut a, Key::Ch('y'));
+    assert_eq!(fs::read_to_string(&path).unwrap(), second);
+    assert_eq!(a.tabs[0].lines[1], "line 2");
+    press(&mut a, Key::Esc);
+    press(&mut a, Key::Ch('D'));
+    press(&mut a, Key::Mouse(2, 2, 0));
+    assert_eq!(git(&a.tree.root, &["show", ":файл с пробелами.txt"]), base);
+    assert_eq!(fs::read_to_string(&path).unwrap(), second);
+    press(&mut a, Key::Esc);
+    press(&mut a, Key::Enter);
+    press(&mut a, Key::Mouse(1, 2, 0));
+    press(&mut a, Key::Esc);
+    press(&mut a, Key::Ch('D'));
+    press(&mut a, Key::Ch('x'));
+    press(&mut a, Key::Ch('y'));
+    assert_eq!(fs::read_to_string(&path).unwrap(), base);
+    assert!(a.git.files.is_empty());
+}
+
+#[test]
+fn diff_rejects_unsaved_and_outdated_edits() {
+    let (_temp, mut a, path, base) = review_fixture();
+    fs::write(&path, base.replace("line 24", "new")).unwrap();
+    a.open(&path).unwrap();
+    action(&mut a, Action::Status);
+    action(&mut a, Action::Diff(false));
+    a.tabs[0].insert("unsaved");
+    assert!(a.apply_hunk(true).is_err());
+    a.tabs[0].undo();
+    fs::write(&path, "external changes").unwrap();
+    assert!(a.apply_hunk(true).is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "external changes");
+    press(&mut a, Key::Ch('r'));
+    assert!(a.git.diff.as_ref().unwrap().rows.iter().any(|row| {
+        row.right
+            .as_ref()
+            .is_some_and(|(_, text)| text == "external changes")
+    }));
+}
+#[test]
+fn diff_added_file_and_unstaged_edits() {
+    let (_temp, mut a, _, _) = review_fixture();
+    let path = a.tree.root.join("new.txt");
+    fs::write(&path, "first\n").unwrap();
+    action(&mut a, Action::Status);
+    press(&mut a, Key::Enter);
+    assert!(a.git.diff.as_ref().unwrap().added);
+    press(&mut a, Key::Ch('a'));
+    assert_eq!(git(&a.tree.root, &["show", ":new.txt"]), "first");
+    press(&mut a, Key::Esc);
+    press(&mut a, Key::Ch('D'));
+    fs::write(&path, "second\n").unwrap();
+    assert!(a.apply_hunk(true).is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "second\n");
+    press(&mut a, Key::Ch('u'));
+    press(&mut a, Key::Esc);
+    press(&mut a, Key::Enter);
+    press(&mut a, Key::Ch('x'));
+    assert!(a.prompt.as_ref().unwrap().label.contains("Удалить"));
+    press(&mut a, Key::Ch('y'));
+    assert!(!path.exists());
+    assert!(a.git.files.is_empty());
+}
+
+#[test]
+fn history_opens_commit_files_as_read_only_diff() {
+    let (_temp, mut a, path, base) = review_fixture();
+    fs::write(&path, "replacement").unwrap();
+    git(&a.tree.root, &["commit", "-am", "Второй коммит"]);
+    action(&mut a, Action::History(0));
+    assert!(a.view == View::History);
+    assert_eq!(
+        a.git.history.as_ref().unwrap().commits[0].subject,
+        "Второй коммит"
+    );
+    for i in 0..2 {
+        press(&mut a, Key::Mouse(2, 3 + i, 0));
+        assert_eq!(
+            a.git.history.as_ref().unwrap().files.as_ref().unwrap(),
+            &[path.file_name().unwrap()]
+        );
+        press(&mut a, Key::Enter);
+        let d = a.git.diff.as_ref().unwrap();
+        assert!(!d.writable);
+        assert!(d.rows.len() > 20);
+        assert!(a.apply_hunk(true).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "replacement");
+        press(&mut a, Key::Esc);
+        assert!(a.view == View::History);
+        press(&mut a, Key::Esc);
+    }
+    assert_eq!(
+        git(&a.tree.root, &["show", "HEAD~1:файл с пробелами.txt"]),
+        base
+    );
+}
+
+#[test]
+fn edit_block_roundtrip_and_undo() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("demo.py");
+    let original = "    пример = 1\r\n\r\n\t# старый\r\n  pass";
+    fs::write(&path, original).unwrap();
+    let mut b = Buffer::load(&path).unwrap();
+    b.points.insert(2);
+    b.go(0, 7);
+    b.anchor = Some(Selection::Lines(3));
+    b.toggle_comment().unwrap();
+    assert_eq!(
+        b.lines,
+        ["    # пример = 1", "", "\t# # старый", "  # pass"]
+    );
+    assert_eq!(b.x, 9);
+    assert_eq!(b.anchor, Some(Selection::Lines(3)));
+    b.toggle_comment().unwrap();
+    assert_eq!(b.x, 7);
+    b.save().unwrap();
+    assert_eq!(fs::read_to_string(path).unwrap(), original);
+    b.indent(4, true);
+    assert_eq!(b.lines, ["пример = 1", "", "# старый", "pass"]);
+    assert_eq!(b.x, 3);
+    b.undo();
+    assert_eq!(b.lines.join("\r\n"), original);
+    assert_eq!(b.x, 7);
+    assert!(b.points.contains(&2));
+    b.redo();
+    assert_eq!(b.line(), "пример = 1");
+    b.insert("    ");
+    b.back_tab(4);
+    assert_eq!(b.line(), "пример = 1");
+    assert_eq!(b.x, 3);
+}
+
+#[test]
+fn completion_filters_language_and_non_code() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("demo.py");
+    fs::write(
+        &path,
+        "пример = 1\n# private_comment\nprint('private_string')\n",
+    )
+    .unwrap();
+    let mut b = Buffer::load(&path).unwrap();
+    b.go(3, 0);
+    b.insert("пр");
+    let m = completion::Completion::new(&b, false).unwrap();
+    assert_eq!(m.items, ["пример"]);
+    b.undo();
+    let m = completion::Completion::new(&b, true).unwrap();
+    assert!(m.items.iter().any(|i| i == "nonlocal"));
+    assert!(
+        !m.items
+            .iter()
+            .any(|i| i.starts_with("private") || i == "mut")
+    );
+    b.insert("# пр");
+    assert!(completion::Completion::new(&b, false).is_none());
+    b.undo();
+    b.insert("if x:");
+    b.newline(2, true);
+    assert_eq!(b.line(), "  ");
+    b.path = dir.path().join("demo.rs");
+    let m = completion::Completion::new(&b, true).unwrap();
+    assert!(m.items.iter().any(|i| i == "mut"));
+    assert!(!m.items.iter().any(|i| i == "nonlocal"));
+}
+
+#[test]
+fn words_follow_identifiers_punctuation_and_line_breaks() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("demo.rs");
+    fs::write(&path, "имя_2::next   test\n\n  \t\n  last").unwrap();
+    let mut b = Buffer::load(&path).unwrap();
+    let stops = [(0, 0), (0, 5), (0, 7), (0, 14), (3, 2)];
+    for pos in &stops[1..] {
+        b.word(false);
+        assert_eq!((b.y, b.x), *pos);
+    }
+    for pos in stops[..4].iter().rev() {
+        b.word(true);
+        assert_eq!((b.y, b.x), *pos);
+    }
+    b.word(true);
+    assert_eq!((b.y, b.x), (0, 0));
+    b.go(0, 4);
+    b.word(true);
+    assert_eq!(b.x, 0);
+    b.go(0, 12);
+    b.word(false);
+    assert_eq!(b.x, 14);
+    b.go(3, 5);
+    b.word(false);
+    assert_eq!(b.x, 5);
+}
+
+#[test]
+fn visual_word_selection_forward_backward_and_across_lines() {
+    use Key::Ch;
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("demo.py");
+    fs::write(&path, "привет user_id\nдва слова").unwrap();
+    let mut a = App::new(dir.path().to_owned()).unwrap();
+    a.open(&path).unwrap();
+    for c in "vw".chars() {
+        press(&mut a, Ch(c));
+    }
+    assert_eq!(a.tabs[0].selected_columns(0), Some(0..=7));
+    assert_eq!(a.tabs[0].selected_columns(1), None);
+    press(&mut a, Key::Esc);
+    for c in "llviwy".chars() {
+        press(&mut a, Ch(c));
+    }
+    assert!(matches!(&a.register,Some(editor::Register::Text(s)) if s == "user_id"));
+    assert!(!a.tabs[0].dirty());
+    for c in "wvbd".chars() {
+        press(&mut a, Ch(c));
+    }
+    assert_eq!(a.tabs[0].lines, ["привет ва слова"]);
+    assert!(matches!(&a.register,Some(editor::Register::Text(s)) if s == "user_id\nд"));
+    press(&mut a, Ch('u'));
+    assert_eq!(a.tabs[0].lines, ["привет user_id", "два слова"]);
+    assert!(!a.tabs[0].dirty());
+    for c in "VjyGp".chars() {
+        press(&mut a, Ch(c));
+    }
+    assert_eq!(
+        a.tabs[0].lines,
+        ["привет user_id", "два слова", "привет user_id", "два слова"]
+    );
+}
+
+#[test]
+fn word_end_selects_name_without_parentheses_and_pastes_below() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("demo.py");
+    fs::write(&path, "life()\nnext\n\n  имя_2").unwrap();
+    let mut app = App::new(dir.path().into()).unwrap();
+    app.open(&path).unwrap();
+    app.tabs[0].points.insert(1);
+    for c in "ve".chars() {
+        app.handle(Key::Ch(c)).unwrap();
+    }
+    assert_eq!(app.tabs[0].selected_columns(0), Some(0..=3));
+    for c in "ylP".chars() {
+        app.handle(Key::Ch(c)).unwrap();
+    }
+    let b = &mut app.tabs[0];
+    assert_eq!(b.lines, ["life()", "life", "next", "", "  имя_2"]);
+    assert_eq!((b.y, b.x), (1, 0));
+    assert!(b.points.contains(&2));
+    b.undo();
+    assert!(b.points.contains(&1));
+    assert!(!b.dirty());
+    b.word_end();
+    assert_eq!(b.x, 3);
+    b.word_end();
+    assert_eq!(b.x, 5);
+    b.word_end();
+    assert_eq!((b.y, b.x), (1, 3));
+    b.word_end();
+    assert_eq!((b.y, b.x), (3, 6));
+    b.word_end();
+    assert_eq!((b.y, b.x), (3, 6));
+    for c in "ggved".chars() {
+        app.handle(Key::Ch(c)).unwrap();
+    }
+    assert_eq!(app.tabs[0].line(), "()");
+}
+
+#[test]
+fn paste_below_preserves_blocks_blank_lines_and_final_newline() {
+    use editor::Register;
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("demo.rs");
+    fs::write(&path, "a\r\n\r\nb\r\n").unwrap();
+    let mut b = Buffer::load(&path).unwrap();
+    let text = Register::Text("one\n  два".into());
+    b.paste(&text, true);
+    assert_eq!(b.lines, ["a", "one", "  два", "b", ""]);
+    b.undo();
+    assert_eq!(b.lines, ["a", "", "b", ""]);
+    b.go(1, 0);
+    b.paste(&text, true);
+    assert_eq!(b.lines, ["a", "", "one", "  два", "b", ""]);
+    b.undo();
+    b.go(2, 0);
+    b.paste(&Register::Lines("x\ny".into()), true);
+    b.save().unwrap();
+    assert_eq!(
+        fs::read_to_string(path).unwrap(),
+        "a\r\n\r\nb\r\nx\r\ny\r\n"
+    );
+}
+
+#[test]
+fn move_blocks_and_open_lines() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("demo.py");
+    fs::write(&path, "first\n  строка\n  other\nlast\n").unwrap();
+    let mut a = App::new(dir.path().into()).unwrap();
+    a.open(&path).unwrap();
+    a.tabs[0].points.extend([1, 3]);
+    for c in "jllvjJ".chars() {
+        press(&mut a, Key::Ch(c));
+    }
+    let b = &a.tabs[0];
+    assert_eq!(&b.lines, &["first", "last", "  строка", "  other", ""]);
+    assert_eq!(b.anchor, Some(Selection::Text(2, 2)));
+    assert_eq!((b.y, b.x), (3, 2));
+    assert_eq!(b.points.iter().copied().collect::<Vec<_>>(), [1, 2]);
+    for c in "Ju".chars() {
+        press(&mut a, Key::Ch(c));
+    }
+    assert!(!a.tabs[0].dirty());
+    assert_eq!(a.tabs[0].points.iter().copied().collect::<Vec<_>>(), [1, 3]);
+    for c in "VkK".chars() {
+        press(&mut a, Key::Ch(c));
+    }
+    assert_eq!(a.tabs[0].anchor, Some(Selection::Lines(1)));
+    assert_eq!(a.tabs[0].line(), "  строка");
+    press(&mut a, Key::Esc);
+    press(&mut a, Key::Ch('O'));
+    assert!(a.insert);
+    assert_eq!(a.tabs[0].line(), "  ");
+    assert_eq!(a.tabs[0].x, 2);
+    press(&mut a, Key::Esc);
+    for c in "ujo".chars() {
+        press(&mut a, Key::Ch(c));
+    }
+    assert!(a.insert);
+    assert_eq!(a.tabs[0].y, 2);
+    assert_eq!(a.tabs[0].line(), "  ");
+}
+
+#[test]
+fn file_replacement_literal_unicode_one_undo() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("тест.py");
+    let text = "А.* /тест/ А.*\r\nа.* А.*\r\n";
+    fs::write(&path, text).unwrap();
+    let mut a = App::new(dir.path().into()).unwrap();
+    a.open(&path).unwrap();
+    a.substitution(r"А.*/a\/b/fall").unwrap();
+    assert_eq!(a.tabs[0].lines, ["a/b /тест/ a/b", "а.* a/b", ""]);
+    assert_eq!(fs::read_to_string(&path).unwrap(), text);
+    a.tabs[0].undo();
+    assert!(!a.tabs[0].dirty());
+    a.substitution(r"\/тест\///f").unwrap();
+    a.save_all().unwrap();
+    assert_eq!(
+        fs::read_to_string(path).unwrap(),
+        text.replace("/тест/", "")
+    );
+    for expr in ["/text/p", "foo/bar", "foo/bar/j"] {
+        assert!(a.substitution(expr).is_err());
+    }
+}
+
+#[test]
+fn project_replacement_confirm_conflict_and_dirty_buffers() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let open = root.join("a");
+    let dirty = root.join("b");
+    let closed = root.join("c");
+    for path in [&open, &dirty, &closed] {
+        fs::write(path, "old old\r\n").unwrap();
+    }
+    fs::write(root.join("bin"), b"old\0").unwrap();
+    fs::write(root.join("latin1"), b"old\xff").unwrap();
+    fs::create_dir(root.join("env")).unwrap();
+    fs::write(root.join("env/pyvenv.cfg"), "old").unwrap();
+    std::os::unix::fs::symlink(&closed, root.join("link")).unwrap();
+    let mut a = App::new(root.into()).unwrap();
+    a.open(&open).unwrap();
+    a.open(&dirty).unwrap();
+    a.tabs[1].insert("old draft ");
+    a.substitution("old/new/p").unwrap();
+    assert_eq!(a.prompt.as_ref().unwrap().items.len(), 3);
+    press(&mut a, Key::Esc);
+    assert_eq!(fs::read_to_string(&open).unwrap(), "old old\r\n");
+    a.substitution("old/new/p").unwrap();
+    fs::write(&closed, "old external\r\n".repeat(1002)).unwrap();
+    assert!(a.handle(Key::Ch('y')).is_err());
+    assert_eq!(a.tabs[1].line(), "old draft old old");
+    assert_eq!(fs::read_to_string(&open).unwrap(), "old old\r\n");
+    a.substitution("old/new/p").unwrap();
+    press(&mut a, Key::Ch('y'));
+    assert_eq!(
+        fs::read_to_string(&closed).unwrap(),
+        "new external\r\n".repeat(1002)
+    );
+    assert_eq!(fs::read_to_string(&open).unwrap(), "new new\r\n");
+    assert_eq!(fs::read_to_string(&dirty).unwrap(), "old old\r\n");
+    assert_eq!(a.tabs[1].line(), "new draft new new");
+    assert!(a.tabs[1].dirty());
+    assert!(!a.tabs[0].dirty());
+    a.tabs[0].undo();
+    assert_eq!(a.tabs[0].line(), "old old");
+    assert!(a.tabs[0].dirty());
+}
+
+#[test]
+fn python_unused_names_exclude_model_fields_but_include_method_locals() {
+    let source = r#"from django.db import models
+from typing import Final
+import os
+
+registry = {}
+MAX_LENGTH = 100
+UNUSED_2: int = 2
+timeout: Final[int] = 30
+
+class Product(
+    models.Model,
+):
+    title = models.CharField(
+        max_length=MAX_LENGTH,
+    )
+    price: int = 0
+    LABEL = "product"
+    class Meta:
+        db_table = "products"
+
+    async def render(
+        self,
+        default="",
+    ):
+        title = default
+        price = 3
+        return dict(
+            title=f"{self.title}",
+            price=price,
+        )
+
+    enabled = True
+
+def build():
+    class Nested:
+        value = 1
+        FLAG = True
+        def method(self):
+            local = 1
+    temp = 2
+    return Nested()
+"#;
+    let lines = source.lines().map(String::from).collect::<Vec<_>>();
+    let index = analysis::index("Python", &lines);
+    let mut warnings = Vec::new();
+    for (row, entries) in index.unused {
+        for warning in entries {
+            warnings.push((warning.kind, &lines[row][warning.span]));
+        }
+    }
+    assert_eq!(
+        warnings,
+        [
+            ("импорт", "os"),
+            ("константа", "UNUSED_2"),
+            ("константа", "timeout"),
+            ("переменная", "title"),
+            ("переменная", "local"),
+            ("переменная", "temp"),
+        ]
+    );
+}
+
+#[test]
+fn code_index_motions_and_unused_names() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("demo.py");
+    fs::write(
+        &path,
+        r#"import os, sys as system
+from tools import A as B, C
+'''example
+def hidden(): pass
+class Hidden: ...
+'''
+class Demo:
+    async def work(self):
+        лишнее: int = 0
+        value = B()
+        return f"{value}"
+def other():
+    лишнее = 1
+    print(лишнее, os)
+# system C
+"#,
+    )
+    .unwrap();
+    let mut a = App::new(dir.path().into()).unwrap();
+    a.open(&path).unwrap();
+    for (keys, pos) in [
+        ("]f", (7, 4)),
+        ("]f", (11, 0)),
+        ("[f", (7, 4)),
+        ("[c", (6, 0)),
+        ("gg]c", (6, 0)),
+    ] {
+        for c in keys.chars() {
+            press(&mut a, Key::Ch(c));
+        }
+        assert_eq!((a.tabs[0].y, a.tabs[0].x), pos);
+    }
+    let names = |b: &Buffer| {
+        b.analysis()
+            .unused
+            .iter()
+            .flat_map(|(&row, list)| {
+                list.iter()
+                    .map(move |w| b.lines[row][w.span.clone()].to_owned())
+            })
+            .collect::<Vec<_>>()
+    };
+    let b = &mut a.tabs[0];
+    assert_eq!(names(b), ["system", "C", "лишнее"]);
+    b.go(b.lines.len() - 1, 0);
+    b.insert("print(C, system)");
+    assert_eq!(names(b), ["лишнее"]);
+    b.undo();
+    assert_eq!(names(b), ["system", "C", "лишнее"]);
+    let path = dir.path().join("demo.rs");
+    fs::write(
+        &path,
+        r##"use std::{io, fmt::Debug as D};
+fn main() {
+    let mut left = 0;
+    let used = io::stdin();
+    println!("{used:?}");
+    let _doc = r#"
+struct NotHere;
+fn hidden() {}
+"#;
+}
+/* fn none() {}
+struct Hidden; */
+pub(crate) struct Unused;
+impl Other {
+    pub async fn run() {}
+}
+"##,
+    )
+    .unwrap();
+    a.open(&path).unwrap();
+    let b = &a.tabs[1];
+    assert_eq!(names(b), ["D", "left", "Unused", "run"]);
+    assert_eq!(b.analysis().jump(0, false, true), Some((12, 0)));
+    assert_eq!(b.analysis().jump(1, true, true), Some((14, 4)));
+    assert_eq!(b.analysis().jump(14, true, false), Some((1, 0)));
+    assert_eq!(b.analysis().jump(14, true, true), None);
+}
+
+#[test]
+fn rust_declarations_ignore_multiline_strings_and_close_trait_signatures() {
+    let source = r#"trait Service {
+    fn request(&self);
+}
+fn real() {
+    let _example = "
+fn fake() {}
+struct NotCode;
+";
+}
+struct Real;
+"#;
+    let lines = source.lines().map(String::from).collect::<Vec<_>>();
+    let index = analysis::index("Rust", &lines);
+    assert_eq!(index.jump(0, true, true), Some((1, 4)));
+    assert_eq!(index.jump(1, true, true), Some((3, 0)));
+    assert_eq!(index.jump(3, true, true), None);
+    assert_eq!(index.jump(0, false, true), Some((9, 0)));
+}
+
+#[test]
+fn explorer_and_search_switch_open_tabs_without_reopening_files() {
+    let dir = tempdir().unwrap();
+    let mut a = App::new(dir.path().into()).unwrap();
+    press(&mut a, Key::DoubleShift);
+    assert!(a.prompt.is_none());
+    for i in 0..20 {
+        let folder = dir.path().join(format!("проект{i:02}"));
+        fs::create_dir(&folder).unwrap();
+        let path = folder.join("demo.py");
+        fs::write(&path, "pass").unwrap();
+        a.open(&path).unwrap();
+    }
+    a.tabs[19].insert("draft");
+    a.tree_visible = false;
+    press(&mut a, Key::Ch('E'));
+    assert!(a.tree_visible && a.focus == Focus::Tree);
+    assert_eq!(a.tree.rows[a.tree.index].0, a.tabs[19].path);
+    press(&mut a, Key::Ch('E'));
+    assert!(a.focus == Focus::Editor);
+    press(&mut a, Key::Ch('L'));
+    assert_eq!(a.tab, 0);
+    press(&mut a, Key::Ch('H'));
+    assert_eq!(a.tab, 19);
+    press(&mut a, Key::DoubleShift);
+    let list = a.prompt.as_ref().unwrap();
+    assert_eq!(list.items.len(), 20);
+    assert_eq!(list.index, 19);
+    assert_eq!(list.items[19], "● проект19/demo.py");
+    press(&mut a, Key::PgUp);
+    press(&mut a, Key::Enter);
+    assert_eq!(a.tab, 3);
+    for c in " ftПРОЕКТ19/".chars() {
+        press(&mut a, Key::Ch(c));
+    }
+    press(&mut a, Key::Enter);
+    assert_eq!(a.tab, 19);
+    assert_eq!(a.tabs[19].line(), "draftpass");
+    assert_eq!(a.tabs.len(), 20);
+    press(&mut a, Key::Ch('i'));
+    press(&mut a, Key::DoubleShift);
+    press(&mut a, Key::Esc);
+    for c in "EHL".chars() {
+        press(&mut a, Key::Ch(c));
+    }
+    assert!(a.insert);
+    assert_eq!(a.tabs[19].line(), "draftEHLpass");
+}
+
+#[test]
+fn keep_current_tab_protects_edits_and_never_exits() {
+    let dir = tempdir().unwrap();
+    let mut a = App::new(dir.path().into()).unwrap();
+    let only = |a: &mut App| {
+        press(a, Key::Ch(' '));
+        press(a, Key::Ch('Q'));
+    };
+    only(&mut a);
+    assert!(!a.exit);
+    for name in ["one", "two", "three"] {
+        let path = dir.path().join(name);
+        fs::write(&path, "original").unwrap();
+        a.open(&path).unwrap();
+    }
+    a.select_view(1);
+    a.tabs[1].insert("keep");
+    a.tabs[2].insert("discard");
+    fs::write(&a.tabs[2].path, "external").unwrap();
+    only(&mut a);
+    assert!(a.handle(Key::Ch('s')).is_err());
+    assert_eq!(a.tabs.len(), 3);
+    only(&mut a);
+    press(&mut a, Key::Ch('y'));
+    assert_eq!(a.tabs.len(), 1);
+    assert_eq!(a.tab, 0);
+    assert_eq!(a.tabs[0].line(), "keeporiginal");
+    assert_eq!(a.tabs[0].x, 4);
+    assert_eq!(
+        fs::read_to_string(dir.path().join("three")).unwrap(),
+        "external"
+    );
+    only(&mut a);
+    assert!(a.prompt.is_none() && !a.exit);
+    a.tabs[0].undo();
+    assert!(!a.tabs[0].dirty());
+}
+
+#[test]
+fn keep_current_tab_includes_git_views() {
+    let (_temp, mut a, path, _) = review_fixture();
+    for view in [View::Diff, View::History, View::File] {
+        a.open(&path).unwrap();
+        action(&mut a, Action::History(0));
+        press(&mut a, Key::Enter);
+        press(&mut a, Key::Enter);
+        assert!(a.git.diff.is_some() && a.git.history.is_some());
+        a.select_view(match view {
+            View::File => 0,
+            View::History => 1,
+            View::Diff => 2,
+        });
+        press(&mut a, Key::Ch(' '));
+        press(&mut a, Key::Ch('Q'));
+        assert!(a.view == view && !a.exit);
+        assert_eq!(a.tabs.len(), usize::from(view == View::File));
+        assert_eq!(a.git.history.is_some(), view == View::History);
+        assert_eq!(a.git.diff.is_some(), view == View::Diff);
+    }
+}
+
+#[test]
+fn paired_input_keeps_the_cursor_inside_and_undoes_in_one_step() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("demo.py");
+    fs::write(&path, "ёж = ;").unwrap();
+    for pair in ["()", "[]", "{}", "''", "\"\""] {
+        let mut b = Buffer::load(&path).unwrap();
+        b.go(0, 5);
+        let mut chars = pair.chars();
+        b.type_char(chars.next().unwrap(), true);
+        let expected = format!("ёж = {pair};");
+        assert_eq!(b.line(), expected);
+        assert_eq!(b.x, 6);
+        b.undo();
+        assert_eq!(b.line(), "ёж = ;");
+        assert!(!b.dirty());
+        b.redo();
+        assert_eq!(b.x, 6);
+        b.backspace(true);
+        assert_eq!(b.line(), "ёж = ;");
+        assert_eq!(b.x, 5);
+        b.undo();
+        assert_eq!(b.line(), expected);
+        b.type_char('я', true);
+        b.type_char(chars.next().unwrap(), true);
+        assert_eq!(b.x, 8);
+        b.undo();
+        assert_eq!(b.line(), expected);
+    }
+}
+
+#[test]
+fn paired_input_handles_nested_literals_lifetimes_and_escaped_quotes() {
+    let dir = tempdir().unwrap();
+    for (name, code) in [
+        (
+            "demo.py",
+            r#"print([{"ключ": f'{value}'}], "don't", 'it\'s', "\"")"#,
+        ),
+        ("demo.rs", r#"fn name<'a>(s: &'a str) -> &'a str { "é" }"#),
+        ("demo.rs", r#"let quote = '\''; let byte = b'a';"#),
+    ] {
+        let path = dir.path().join(name);
+        fs::write(&path, "").unwrap();
+        let mut b = Buffer::load(&path).unwrap();
+        for c in code.chars() {
+            b.type_char(c, true);
+        }
+        assert_eq!(b.line(), code);
+        assert_eq!(b.x, code.chars().count());
+    }
+}
+
+#[test]
+fn paired_input_indents_blocks_but_leaves_paste_and_disabled_setting_literal() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("demo.rs");
+    fs::write(&path, "  fn demo() ").unwrap();
+    let mut a = App::new(dir.path().into()).unwrap();
+    a.open(&path).unwrap();
+    a.settings.0["tab_size"] = json!(2);
+    press(&mut a, Key::Ch('A'));
+    press(&mut a, Key::Ch('{'));
+    press(&mut a, Key::Enter);
+    assert_eq!(a.tabs[0].lines, ["  fn demo() {", "    ", "  }"]);
+    assert_eq!((a.tabs[0].y, a.tabs[0].x), (1, 4));
+    a.tabs[0].undo();
+    assert_eq!(a.tabs[0].line(), "  fn demo() {}");
+    press(&mut a, Key::Back);
+    press(&mut a, Key::Paste("([".into()));
+    assert_eq!(a.tabs[0].line(), "  fn demo() ([");
+    a.settings.0["auto_pairs"] = json!(false);
+    press(&mut a, Key::Ch('"'));
+    assert_eq!(a.tabs[0].line(), "  fn demo() ([\"");
+}
+
+#[test]
+fn language_diagnostics_are_independent_and_follow_unicode_edits() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("demo.py");
+    fs::write(&path, "🐍name\nother\n").unwrap();
+    let mut app = App::new(dir.path().into()).unwrap();
+    app.open(&path).unwrap();
+    let b = &mut app.tabs[0];
+    b.set_diagnostics(
+        "ty",
+        &[json!({"message":"type", "severity":2, "range":{"start":{"line":0,"character":2}}})],
+    );
+    b.set_diagnostics(
+        "ruff",
+        &[json!({"message":"unknown", "code":"F821","location":{"row":2,"column":3}})],
+    );
+    assert!(!b.row_diagnostics(0)[0].error);
+    assert_eq!(b.row_diagnostics(1)[0].message, "F821 unknown");
+    app.handle(Key::Ch(']')).unwrap();
+    app.handle(Key::Ch('d')).unwrap();
+    assert_eq!((app.tabs[0].y, app.tabs[0].x), (0, 1));
+    app.handle(Key::Ch('[')).unwrap();
+    app.handle(Key::Ch('d')).unwrap();
+    assert_eq!((app.tabs[0].y, app.tabs[0].x), (1, 2));
+    app.reset_servers(false, true);
+    assert!(app.tabs[0].row_diagnostics(0).is_empty());
+    assert_eq!(app.tabs[0].row_diagnostics(1).len(), 1);
+    app.tabs[0].insert("test");
+    assert!(app.tabs[0].diagnostics.is_empty());
+}
+
+#[test]
+fn server_results_keep_local_choice_and_skip_unsafe_edits() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("demo.py");
+    fs::write(&path, "lookup = local\nobj.lo").unwrap();
+    let mut app = App::new(dir.path().into()).unwrap();
+    app.open(&path).unwrap();
+    let b = &mut app.tabs[0];
+    b.go(1, 6);
+    assert!(completion::wants_server(b, false));
+    let mut menu = completion::Completion::new(b, false).unwrap();
+    menu.selected = 1;
+    app.completion = Some(menu);
+    assert!(app.merge_completion(
+        &json!([
+            {"label":"lookup"}, {"label":"lower"}, {"label":"lower"},
+            {"insertText":"log($1)", "insertTextFormat":2},
+            {"label":"log","additionalTextEdits":[{}]},
+            {"label":"not_matching"}
+        ]),
+        false
+    ));
+    let menu = app.completion.as_ref().unwrap();
+    assert_eq!(menu.items, ["local", "lookup", "lower"]);
+    assert_eq!(menu.local_count, 2);
+    assert_eq!(menu.selected, 1);
+    app.insert = true;
+    app.completion_key(&Key::Enter);
+    assert_eq!(app.tabs[0].line(), "obj.lookup");
+}
+
+#[test]
+fn git_tree_routes_partial_changes_and_tracks_staging_by_path() {
+    use Key::*;
+    use git::Group::*;
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    git(dir, &["init", "-b", "main"]);
+    configure(dir);
+    fs::create_dir_all(dir.join("src/модуль")).unwrap();
+    let file = "src/модуль/с пробелом.py";
+    let path = dir.join(file);
+    fs::write(&path, "base\n").unwrap();
+    git(dir, &["add", "--", file]);
+    git(dir, &["commit", "-m", "base"]);
+    fs::write(&path, "index\n").unwrap();
+    git(dir, &["add", "--", file]);
+    fs::write(&path, "work\n").unwrap();
+    fs::write(dir.join("src/new.py"), "new\n").unwrap();
+    let mut a = App::new(dir.into()).unwrap();
+    drain(&mut a);
+    a.panel(Panel::Git, true);
+    assert_eq!(a.git.changes.rows.len(), 6);
+    assert!(a.git.selected().is_none());
+    assert!(a.git.start(Action::Toggle).is_err());
+    let first_folder = a.layout().1 + 2;
+    press(&mut a, Mouse(3, first_folder, 0));
+    assert_eq!(a.git.changes.rows.len(), 7);
+    press(&mut a, Mouse(3, first_folder + 1, 0));
+    assert_eq!(a.git.changes.rows.len(), 8);
+    press(&mut a, Down);
+    assert_eq!(a.git.selected().unwrap().0, Staged);
+    press(&mut a, Ch('r'));
+    assert_eq!(a.git.selected().unwrap().1.path, Path::new(file));
+    press(&mut a, Enter);
+    assert!(a.git.diff.as_ref().unwrap().source.version == diff::Version::Index);
+    press(&mut a, Esc);
+    press(&mut a, Ch('2'));
+    assert_eq!(a.git.changes.rows.len(), 2);
+    for key in [Enter, Down, Enter, Down, Enter] {
+        press(&mut a, key);
+    }
+    assert!(a.git.diff.as_ref().unwrap().source.version == diff::Version::Work);
+    press(&mut a, Esc);
+    press(&mut a, Ch('s'));
+    assert_eq!(git(dir, &["show", &format!(":{file}")]), "work");
+    assert_eq!(a.git.changes.rows.len(), 1);
+    press(&mut a, Ch('1'));
+    press(&mut a, Ch('G'));
+    assert_eq!(a.git.selected().unwrap().0, Staged);
+    press(&mut a, Ch('s'));
+    assert_eq!(git(dir, &["show", &format!(":{file}")]), "base");
+    assert_eq!(fs::read_to_string(path).unwrap(), "work\n");
+    for key in [Ch('3'), Right, Right, Ch('0'), Ch('G')] {
+        press(&mut a, key);
+    }
+    assert_eq!(a.git.selected().unwrap().0, Untracked);
+    press(&mut a, Ch('s'));
+    let (group, entry) = a.git.selected().unwrap();
+    assert_eq!(group, Staged);
+    assert_eq!(entry.path, Path::new("src/new.py"));
+    press(&mut a, Ch('s'));
+    assert_eq!(a.git.selected().unwrap().0, Untracked);
+}
+
+#[test]
+fn git_page_keys_and_mouse_share_the_visible_tree() {
+    use Key::*;
+    let temp = tempdir().unwrap();
+    let mut a = App::new(temp.path().into()).unwrap();
+    a.panel(Panel::Git, true);
+    a.settings.0["layout"]["git_height"] = json!(5);
+    a.git.raw = b"## main\0".to_vec();
+    for i in 0..12 {
+        a.git
+            .raw
+            .extend_from_slice(format!("?? folder/f{i:02}.txt\0").as_bytes());
+    }
+    a.git.status();
+    assert_eq!(a.git.changes.rows.len(), 2);
+    press(&mut a, Enter);
+    assert_eq!(a.git.changes.rows.len(), 14);
+    for key in [Ch('G'), Ch('g'), Ch('g')] {
+        press(&mut a, key);
+    }
+    assert_eq!(a.git.changes.index, 0);
+    press(&mut a, PgDn);
+    assert_eq!((a.git.changes.index, a.git.changes.top), (4, 4));
+    assert_eq!(
+        a.git.selected().unwrap().1.path,
+        Path::new("folder/f02.txt")
+    );
+    press(&mut a, PgUp);
+    assert_eq!((a.git.changes.index, a.git.changes.top), (0, 0));
+    press(&mut a, Ch('G'));
+    assert_eq!(a.git.changes.index, 13);
+    press(&mut a, Left);
+    assert_eq!(a.git.changes.index, 1);
+    press(&mut a, Left);
+    assert_eq!(a.git.changes.rows.len(), 2);
+    press(&mut a, PgDn);
+    assert_eq!(a.git.changes.index, 1);
+    press(&mut a, Home);
+    press(&mut a, Enter);
+    assert_eq!(a.git.changes.rows.len(), 1);
+}
+
+#[test]
+fn yaml_viewport_follows_edits_and_comments() {
+    let dir = tempdir().unwrap();
+    for ext in ["yml", "yaml", "YAML"] {
+        let path = dir.path().join(format!("config.{ext}"));
+        fs::write(&path, "body: |\n  # text\nend: true\n").unwrap();
+        let mut b = Buffer::load(&path).unwrap();
+        assert_eq!(b.lang(), "YAML");
+        b.top = 1;
+        let color = |b: &mut Buffer| {
+            let mut result = None;
+            b.yaml_at_top()
+                .unwrap()
+                .spans(&b.lines[b.top], |_, c| result = Some(c));
+            result
+        };
+        assert_eq!(color(&mut b), Some(syntax::GREEN));
+        b.toggle_comment().unwrap();
+        assert_eq!(b.lines[0], "# body: |");
+        assert_eq!(color(&mut b), Some(syntax::DIM));
+        b.undo();
+        assert_eq!(color(&mut b), Some(syntax::GREEN));
+    }
+}

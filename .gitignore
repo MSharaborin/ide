@@ -1,0 +1,8 @@
+/target
+/nvim.log
+.DS_Store
+.env
+.venv/
+__pycache__/
+.idea/
+.vscode/

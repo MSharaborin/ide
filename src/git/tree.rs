@@ -1,0 +1,268 @@
+use super::{File, Git};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum Group {
+    Staged,
+    Unstaged,
+    Untracked,
+}
+
+impl Group {
+    const ALL: [Self; 3] = [Self::Staged, Self::Unstaged, Self::Untracked];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Staged => "Staged",
+            Self::Unstaged => "Unstaged",
+            Self::Untracked => "Untracked",
+        }
+    }
+
+    fn includes(self, f: &File) -> bool {
+        match self {
+            Self::Staged => f.staged(),
+            Self::Unstaged => f.status != "??" && !f.status.ends_with(' '),
+            Self::Untracked => f.status == "??",
+        }
+    }
+}
+
+pub enum Entry {
+    Header(usize),
+    Folder(PathBuf),
+    File(usize),
+}
+
+pub struct Row {
+    pub group: Group,
+    pub entry: Entry,
+    pub depth: usize,
+}
+
+impl Row {
+    fn path<'a>(&'a self, files: &'a [File]) -> &'a Path {
+        match &self.entry {
+            Entry::Header(_) => Path::new(""),
+            Entry::Folder(path) => path,
+            Entry::File(i) => &files[*i].path,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Changes {
+    pub rows: Vec<Row>,
+    pub index: usize,
+    pub top: usize,
+    pub filter: Option<Group>,
+    folded: BTreeSet<Group>,
+    expanded: [BTreeSet<PathBuf>; 3],
+}
+
+impl Changes {
+    pub fn step(&mut self, delta: isize) {
+        self.index = self
+            .index
+            .saturating_add_signed(delta)
+            .min(self.rows.len().saturating_sub(1));
+    }
+
+    pub fn follow(&mut self, height: usize) {
+        self.top = self
+            .top
+            .min(self.index)
+            .min(self.rows.len().saturating_sub(height))
+            .max((self.index + 1).saturating_sub(height));
+    }
+
+    pub fn page(&mut self, height: usize, down: bool) {
+        let delta = if down {
+            height as isize
+        } else {
+            -(height as isize)
+        };
+        self.step(delta);
+        self.top = self.top.saturating_add_signed(delta);
+        self.follow(height);
+    }
+
+    pub fn open(&self, row: &Row) -> bool {
+        match &row.entry {
+            Entry::Header(_) => !self.folded.contains(&row.group),
+            Entry::Folder(path) => self.expanded[row.group as usize].contains(path),
+            Entry::File(_) => false,
+        }
+    }
+
+    // Files are sorted by path components, so a directory's children are contiguous.
+    // Only materialize the visible prefixes, even for large untracked directories.
+    fn build(&mut self, files: &[File]) {
+        self.rows.clear();
+        for group in Group::ALL {
+            if self.filter.is_some_and(|filter| filter != group) {
+                continue;
+            }
+            let count = files.iter().filter(|f| group.includes(f)).count();
+            if count == 0 && self.filter.is_none() {
+                continue;
+            }
+            self.rows.push(Row {
+                group,
+                entry: Entry::Header(count),
+                depth: 0,
+            });
+            if self.folded.contains(&group) {
+                continue;
+            }
+            let mut previous = Path::new("");
+            let mut dir = PathBuf::new();
+            for (i, file) in files.iter().enumerate().filter(|(_, f)| group.includes(f)) {
+                dir.clear();
+                let mut visible = true;
+                let mut depth = 1;
+                for part in file.path.parent().unwrap_or(Path::new("")).components() {
+                    dir.push(part);
+                    if !previous.starts_with(&dir) {
+                        self.rows.push(Row {
+                            group,
+                            entry: Entry::Folder(dir.clone()),
+                            depth,
+                        });
+                    }
+                    if !self.expanded[group as usize].contains(&dir) {
+                        visible = false;
+                        break;
+                    }
+                    depth += 1;
+                }
+                if visible {
+                    self.rows.push(Row {
+                        group,
+                        entry: Entry::File(i),
+                        depth,
+                    });
+                }
+                previous = file.path.parent().unwrap_or(Path::new(""));
+            }
+        }
+        self.index = self.index.min(self.rows.len().saturating_sub(1));
+    }
+
+    fn first_item(&mut self) {
+        self.top = 0;
+        self.index = usize::from(self.rows.get(1).is_some_and(|r| r.depth > 0));
+    }
+}
+
+impl Git {
+    pub fn selected(&self) -> Option<(Group, &File)> {
+        let row = self.changes.rows.get(self.changes.index)?;
+        let Entry::File(i) = row.entry else {
+            return None;
+        };
+        Some((row.group, &self.files[i]))
+    }
+
+    pub(super) fn replace_files(&mut self, mut files: Vec<File>) {
+        let tree = &mut self.changes;
+        let old = tree.rows.get(tree.index).map(|row| {
+            (
+                row.group,
+                row.path(&self.files).to_owned(),
+                matches!(row.entry, Entry::File(_)),
+            )
+        });
+        files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        self.files = files;
+        let Some((mut group, path, file)) = old else {
+            tree.build(&self.files);
+            tree.first_item();
+            return;
+        };
+        // Follow a moved file in the combined view. For MM keep the selected side.
+        if file && tree.filter.is_none() {
+            let at = self.files.partition_point(|f| f.path < path);
+            let same = &self.files[at..];
+            let has = |g: Group| {
+                same.iter()
+                    .take_while(|f| f.path == path)
+                    .any(|f| g.includes(f))
+            };
+            if !has(group)
+                && let Some(target) = Group::ALL.into_iter().find(|&g| has(g))
+            {
+                group = target;
+                tree.expanded[group as usize].extend(
+                    path.ancestors()
+                        .skip(1)
+                        .take_while(|p| !p.as_os_str().is_empty())
+                        .map(Path::to_owned),
+                );
+            }
+        }
+        tree.build(&self.files);
+        if let Some(i) = tree.rows.iter().position(|row| {
+            row.group == group
+                && matches!(row.entry, Entry::File(_)) == file
+                && row.path(&self.files) == path
+        }) {
+            tree.index = i;
+        }
+    }
+
+    pub fn filter_changes(&mut self, filter: Option<Group>) {
+        self.changes.filter = filter;
+        if let Some(group) = filter {
+            self.changes.folded.remove(&group);
+        }
+        self.changes.build(&self.files);
+        self.changes.first_item();
+    }
+
+    pub fn toggle_folder(&mut self) {
+        let tree = &mut self.changes;
+        let Some(row) = tree.rows.get(tree.index) else {
+            return;
+        };
+        match &row.entry {
+            Entry::Header(_) => {
+                if !tree.folded.remove(&row.group) {
+                    tree.folded.insert(row.group);
+                }
+            }
+            Entry::Folder(path) => {
+                let dirs = &mut tree.expanded[row.group as usize];
+                if !dirs.remove(path) {
+                    dirs.insert(path.clone());
+                }
+            }
+            Entry::File(_) => return,
+        }
+        tree.build(&self.files);
+    }
+
+    pub fn tree_arrow(&mut self, right: bool) {
+        let tree = &mut self.changes;
+        let Some(row) = tree.rows.get(tree.index) else {
+            return;
+        };
+        if !matches!(row.entry, Entry::File(_)) && tree.open(row) != right {
+            self.toggle_folder();
+        } else if right {
+            if tree
+                .rows
+                .get(tree.index + 1)
+                .is_some_and(|next| next.depth > row.depth)
+            {
+                tree.index += 1;
+            }
+        } else if let Some(parent) = tree.rows[..tree.index]
+            .iter()
+            .rposition(|r| r.depth < row.depth)
+        {
+            tree.index = parent;
+        }
+    }
+}

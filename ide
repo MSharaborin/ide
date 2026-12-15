@@ -1,0 +1,25 @@
+#!/bin/sh
+set -eu
+root=$(dirname -- "$(realpath "$0")")
+bin="$root/target/release/ide"
+if [ ! -x "$bin" ] || [ "$root/Cargo.toml" -nt "$bin" ] || [ "$root/Cargo.lock" -nt "$bin" ] || [ "$root/settings.json" -nt "$bin" ] ||
+   [ -n "$(find "$root/src" -newer "$bin" -print -quit)" ]; then
+    cargo build --manifest-path "$root/Cargo.toml" --target-dir "$root/target" --release --locked
+fi
+if [ "${1:-}" = "--install" ]; then
+    link="$HOME/.local/bin/ide"
+    mkdir -p "$HOME/.local/bin"
+    if [ ! -e "$link" ] && [ ! -L "$link" ]; then
+        ln -s "$root/ide" "$link"
+    elif [ ! "$link" -ef "$root/ide" ]; then
+        echo "Путь $link уже занят. Существующий файл оставлен без изменений." >&2
+        exit 1
+    fi
+    echo "IDE установлена в $link"
+    case ":${PATH}:" in
+        *":$HOME/.local/bin:"*) ;;
+        *) echo 'Для команды ide добавьте в ~/.zshrc строку export PATH="$HOME/.local/bin:$PATH"' ;;
+    esac
+    exec "$bin" --install-ty
+fi
+exec "$bin" "$@"

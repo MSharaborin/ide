@@ -1,0 +1,734 @@
+use crate::terminal::{columns, width};
+use std::{
+    collections::{BTreeSet, VecDeque},
+    fs, io,
+    path::{Path, PathBuf},
+};
+
+type Pos = (usize, usize);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Selection {
+    Lines(usize),
+    Text(usize, usize),
+}
+
+impl Selection {
+    fn row(self) -> usize {
+        match self {
+            Self::Lines(y) | Self::Text(y, _) => y,
+        }
+    }
+}
+
+pub enum Register {
+    Lines(String),
+    Text(String),
+}
+
+fn word_class(c: char) -> u8 {
+    if c.is_whitespace() {
+        0
+    } else if c.is_alphanumeric() || c == '_' {
+        1
+    } else {
+        2
+    }
+}
+
+struct Change {
+    start: usize,
+    old: Vec<String>,
+    count: usize,
+    pos: Pos,
+    rev: u64,
+    points: BTreeSet<usize>,
+}
+pub struct Buffer {
+    analysis: std::cell::OnceCell<crate::analysis::Index>,
+    yaml: crate::syntax::YamlCache,
+    pub path: PathBuf,
+    pub changed: std::time::Instant,
+    pub last_save: Option<std::time::Instant>,
+    pub diagnostics: Vec<crate::lsp::Diagnostic>,
+    pub lines: Vec<String>,
+    pub y: usize,
+    pub x: usize,
+    pub top: usize,
+    pub left: usize,
+    pub anchor: Option<Selection>,
+    pub points: BTreeSet<usize>,
+    pub query: Option<regex::Regex>,
+    original: String,
+    crlf: bool,
+    rev: u64,
+    saved: u64,
+    next: u64,
+    undo: VecDeque<Change>,
+    redo: Vec<Change>,
+    bytes: usize,
+}
+
+pub fn byte(s: &str, x: usize) -> usize {
+    s.char_indices().nth(x).map(|p| p.0).unwrap_or(s.len())
+}
+
+fn closing(c: char) -> Option<char> {
+    match c {
+        '(' => Some(')'),
+        '[' => Some(']'),
+        '{' => Some('}'),
+        '\'' | '"' => Some(c),
+        _ => None,
+    }
+}
+
+fn escaped(before: &str) -> bool {
+    before.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1
+}
+
+fn literal_apostrophe(before: &str, lang: &str) -> bool {
+    // Rust lifetimes and apostrophes in words have no closing quote.
+    if lang == "Rust" && before.trim_end().ends_with(['&', '<', '+']) {
+        return true;
+    }
+    let word = before
+        .rsplit(|c: char| !c.is_alphanumeric() && c != '_')
+        .next()
+        .unwrap();
+    if word.is_empty() || (lang == "Rust" && word == "b") {
+        return false;
+    }
+    !(lang == "Python"
+        && matches!(
+            word.to_ascii_lowercase().as_str(),
+            "f" | "b" | "r" | "u" | "fr" | "rf" | "br" | "rb"
+        ))
+}
+
+impl Buffer {
+    pub fn load(path: &Path) -> io::Result<Self> {
+        if !path.is_file() {
+            return Err(io::Error::other("Нужен обычный файл"));
+        }
+        let original = fs::read_to_string(path)?;
+        if original.contains('\0') {
+            return Err(io::Error::other("Двоичный файл"));
+        }
+        let crlf = original.contains("\r\n") && !original.replace("\r\n", "").contains('\n');
+        let lines = original
+            .split(if crlf { "\r\n" } else { "\n" })
+            .map(String::from)
+            .collect();
+        Ok(Self {
+            analysis: Default::default(),
+            yaml: Default::default(),
+            path: path.into(),
+            changed: std::time::Instant::now(),
+            last_save: None,
+            diagnostics: vec![],
+            lines,
+            original,
+            crlf,
+            x: 0,
+            y: 0,
+            top: 0,
+            left: 0,
+            anchor: None,
+            points: BTreeSet::new(),
+            query: None,
+            rev: 0,
+            saved: 0,
+            next: 0,
+            undo: VecDeque::new(),
+            redo: vec![],
+            bytes: 0,
+        })
+    }
+    pub fn dirty(&self) -> bool {
+        self.rev != self.saved
+    }
+    pub fn analysis(&self) -> &crate::analysis::Index {
+        self.analysis
+            .get_or_init(|| crate::analysis::index(self.lang(), &self.lines))
+    }
+    pub fn rename(&mut self, path: PathBuf) {
+        self.analysis.take();
+        self.yaml = Default::default();
+        self.path = path;
+        self.diagnostics.clear();
+    }
+    pub fn check_disk(&self) -> io::Result<()> {
+        if fs::read_to_string(&self.path)? != self.original {
+            return Err(io::Error::other("Файл изменён извне. Сохранение отменено"));
+        }
+        Ok(())
+    }
+    pub fn save(&mut self) -> io::Result<()> {
+        if !self.dirty() {
+            return Ok(());
+        }
+        self.check_disk()?;
+        let data = self.lines.join(if self.crlf { "\r\n" } else { "\n" });
+        fs::write(&self.path, &data)?;
+        self.original = data;
+        self.saved = self.rev;
+        self.last_save = Some(std::time::Instant::now());
+        Ok(())
+    }
+    pub fn line(&self) -> &str {
+        &self.lines[self.y]
+    }
+    pub fn len(&self) -> usize {
+        self.line().chars().count()
+    }
+    pub fn go(&mut self, y: usize, x: usize) {
+        self.y = y.min(self.lines.len() - 1);
+        self.x = x.min(self.len());
+    }
+    pub fn shift(&mut self, delta: isize) {
+        self.go(self.y.saturating_add_signed(delta), self.x)
+    }
+    pub fn word(&mut self, back: bool) {
+        if back {
+            loop {
+                let mut chars = self.line()[..byte(self.line(), self.x)]
+                    .chars()
+                    .rev()
+                    .peekable();
+                let mut x = self.x;
+                while chars.next_if(|c| c.is_whitespace()).is_some() {
+                    x -= 1;
+                }
+                if let Some(&c) = chars.peek() {
+                    let class = word_class(c);
+                    self.x = x - chars.take_while(|&ch| word_class(ch) == class).count();
+                    return;
+                }
+                if self.y == 0 {
+                    self.x = 0;
+                    return;
+                }
+                self.y -= 1;
+                self.x = self.len();
+            }
+        }
+        let mut chars = self.line().chars().skip(self.x).peekable();
+        if let Some(&c) = chars.peek() {
+            let class = word_class(c);
+            let mut x = self.x;
+            while chars.next_if(|&ch| word_class(ch) == class).is_some() {
+                x += 1;
+            }
+            if let Some(skip) = chars.position(|ch| !ch.is_whitespace()) {
+                self.x = x + skip;
+                return;
+            }
+        }
+        for row in self.y + 1..self.lines.len() {
+            if let Some(x) = self.lines[row].chars().position(|c| !c.is_whitespace()) {
+                self.y = row;
+                self.x = x;
+                return;
+            }
+        }
+        self.x = self.x.max(self.len().saturating_sub(1));
+    }
+
+    pub fn word_end(&mut self) {
+        for row in self.y..self.lines.len() {
+            // Start past the cursor so another e advances to the next word.
+            let start = if row == self.y { self.x + 1 } else { 0 };
+            let mut chars = self.lines[row].chars().enumerate().skip(start);
+            if let Some((x, c)) = chars.find(|(_, c)| !c.is_whitespace()) {
+                let class = word_class(c);
+                self.y = row;
+                self.x = x + chars.take_while(|&(_, ch)| word_class(ch) == class).count();
+                return;
+            }
+        }
+    }
+
+    pub fn select_word(&mut self) {
+        let x = self.x.min(self.len().saturating_sub(1));
+        let (left, right) = self.line().split_at(byte(self.line(), x));
+        let Some(c) = right.chars().next() else {
+            return;
+        };
+        let class = word_class(c);
+        let same = |c: &char| word_class(*c) == class;
+        let first = x - left.chars().rev().take_while(same).count();
+        let last = x + right.chars().take_while(same).count() - 1;
+        self.anchor = Some(Selection::Text(self.y, first));
+        self.x = last;
+    }
+    pub fn col(&self) -> usize {
+        columns(&self.line()[..byte(self.line(), self.x)])
+    }
+    pub fn click(&mut self, y: usize, col: usize) {
+        self.go(y, 0);
+        let mut n = 0;
+        self.x = self
+            .line()
+            .chars()
+            .take_while(|&c| {
+                n += width(c);
+                n <= col
+            })
+            .count();
+    }
+    pub fn follow(&mut self, h: usize, w: usize) {
+        self.top = self.top.min(self.y).max((self.y + 1).saturating_sub(h));
+        let col = self.col();
+        self.left = self.left.min(col).max((col + 1).saturating_sub(w));
+    }
+    fn swap(&mut self, c: Change) -> Change {
+        self.analysis.take();
+        self.yaml.invalidate(c.start);
+        self.anchor = None;
+        let count = c.old.len();
+        let old = self.lines.splice(c.start..c.start + c.count, c.old);
+        let old = old.collect::<Vec<_>>();
+
+        let inverse = Change {
+            old,
+            count,
+            start: c.start,
+            pos: (self.y, self.x),
+            rev: self.rev,
+            points: std::mem::replace(&mut self.points, c.points),
+        };
+        self.rev = c.rev;
+        self.changed = std::time::Instant::now();
+        self.diagnostics.clear();
+        self.go(c.pos.0, c.pos.1);
+        inverse
+    }
+    fn remember(&mut self, c: Change) {
+        self.bytes += c.old.iter().map(String::len).sum::<usize>();
+        self.undo.push_back(c);
+        while self.undo.len() > 1 && (self.undo.len() > 2000 || self.bytes > 4 * 1024 * 1024) {
+            self.bytes -= self
+                .undo
+                .pop_front()
+                .unwrap()
+                .old
+                .iter()
+                .map(String::len)
+                .sum::<usize>();
+        }
+    }
+    pub fn undo(&mut self) {
+        if let Some(c) = self.undo.pop_back() {
+            self.bytes -= c.old.iter().map(String::len).sum::<usize>();
+            let inv = self.swap(c);
+            self.redo.push(inv);
+        }
+    }
+    pub fn redo(&mut self) {
+        if let Some(c) = self.redo.pop() {
+            let inv = self.swap(c);
+            self.remember(inv)
+        }
+    }
+    fn replace(&mut self, start: usize, count: usize, lines: Vec<String>, pos: Pos) {
+        let diff = lines.len() as isize - count as isize;
+        let points = self
+            .points
+            .iter()
+            .filter_map(|&y| {
+                if y >= start + count {
+                    Some(y.saturating_add_signed(diff))
+                } else if y < start + lines.len() {
+                    Some(y)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        self.next += 1;
+        let change = self.swap(Change {
+            start,
+            count,
+            old: lines,
+            pos,
+            rev: self.next,
+            points,
+        });
+        self.remember(change);
+        self.redo.clear();
+    }
+    pub fn insert(&mut self, s: &str) {
+        self.insert_at(self.x, s);
+    }
+
+    pub fn type_char(&mut self, c: char, auto_pairs: bool) {
+        if auto_pairs && (closing(c).is_some() || matches!(c, ')' | ']' | '}')) {
+            let (before, after) = self.line().split_at(byte(self.line(), self.x));
+            if !escaped(before) {
+                if matches!(c, ')' | ']' | '}' | '\'' | '"') && after.starts_with(c) {
+                    self.x += 1;
+                    return;
+                }
+                if let Some(close) = closing(c)
+                    && !(c == '\'' && literal_apostrophe(before, self.lang()))
+                {
+                    self.insert(&format!("{c}{close}"));
+                    self.x -= 1;
+                    return;
+                }
+            }
+        }
+        self.insert(&c.to_string());
+    }
+
+    fn empty_pair(&self) -> Option<char> {
+        let (before, after) = self.line().split_at(byte(self.line(), self.x));
+        let open = before.chars().next_back()?;
+        let close = closing(open)?;
+        (after.starts_with(close) && !escaped(&before[..before.len() - 1])).then_some(open)
+    }
+
+    pub fn backspace(&mut self, auto_pairs: bool) {
+        if auto_pairs && self.empty_pair().is_some() {
+            let at = byte(self.line(), self.x);
+            let mut line = self.line().to_owned();
+            // Both delimiters are ASCII, even when the surrounding text is not.
+            line.replace_range(at - 1..at + 1, "");
+            self.replace(self.y, 1, vec![line], (self.y, self.x - 1));
+        } else {
+            self.erase(true);
+        }
+    }
+
+    fn insert_at(&mut self, x: usize, s: &str) {
+        let (a, b) = self.line().split_at(byte(self.line(), x));
+        let mut lines: Vec<String> = s.split('\n').map(String::from).collect();
+        lines[0].insert_str(0, a);
+        let pos = (
+            self.y + lines.len() - 1,
+            lines.last().unwrap().chars().count(),
+        );
+        lines.last_mut().unwrap().push_str(b);
+        self.replace(self.y, 1, lines, pos)
+    }
+    pub fn selected_rows(&self) -> std::ops::RangeInclusive<usize> {
+        let start = self.anchor.map_or(self.y, Selection::row);
+        start.min(self.y)..=start.max(self.y)
+    }
+
+    fn text_span(&self) -> Option<(Pos, Pos)> {
+        let Selection::Text(y, x) = self.anchor? else {
+            return None;
+        };
+        let a = (y, x);
+        let b = (self.y, self.x);
+        Some((a.min(b), a.max(b)))
+    }
+
+    pub fn selected_columns(&self, row: usize) -> Option<std::ops::RangeInclusive<usize>> {
+        let ((start, left), (end, right)) = self.text_span()?;
+        if !(start..=end).contains(&row) {
+            return None;
+        }
+        let from = if row == start { left } else { 0 };
+        let to = if row == end { right } else { usize::MAX };
+        Some(from..=to)
+    }
+
+    pub fn take_selection(&mut self, cut: bool) -> Register {
+        let rows = self.selected_rows();
+        let (start, end) = (*rows.start(), *rows.end());
+        let count = end - start + 1;
+        let (register, col, replacement) = if let Some(((_, left), (_, right))) = self.text_span() {
+            let first = &self.lines[start];
+            let last = &self.lines[end];
+            let a = byte(first, left);
+            let b = byte(last, right + 1);
+            let text = if start == end {
+                first[a..b].to_owned()
+            } else {
+                let mut text = first[a..].to_owned();
+                for line in &self.lines[start + 1..end] {
+                    text.push('\n');
+                    text.push_str(line);
+                }
+                text.push('\n');
+                text.push_str(&last[..b]);
+                text
+            };
+            (
+                Register::Text(text),
+                left,
+                vec![format!("{}{}", &first[..a], &last[b..])],
+            )
+        } else {
+            let lines = if count == self.lines.len() {
+                vec![String::new()]
+            } else {
+                vec![]
+            };
+            (Register::Lines(self.lines[rows].join("\n")), 0, lines)
+        };
+        self.anchor = None;
+        if cut {
+            self.replace(start, count, replacement, (start, col));
+        } else {
+            self.go(start, col);
+        }
+        register
+    }
+
+    // A block edit is one undo step. Only ASCII indentation and delimiters change.
+    fn edit_rows<'a>(&mut self, edit: impl Fn(&str) -> (usize, usize, &'a str)) {
+        let rows = self.selected_rows();
+        let start = *rows.start();
+        let mut anchor = self.anchor;
+        let mut x = self.x;
+        let mut lines = self.lines[rows.clone()].to_vec();
+        for (i, line) in lines.iter_mut().enumerate() {
+            let (at, remove, add) = edit(line);
+            line.replace_range(at..at + remove, add);
+            let adjust = |col: &mut usize| {
+                if *col >= at {
+                    *col = col.saturating_sub(remove).max(at) + add.len();
+                }
+            };
+            if start + i == self.y {
+                adjust(&mut x);
+            }
+            if let Some(Selection::Text(row, col)) = &mut anchor
+                && start + i == *row
+            {
+                adjust(col);
+            }
+        }
+        if lines != self.lines[rows] {
+            self.replace(start, lines.len(), lines, (self.y, x));
+            self.anchor = anchor;
+        }
+    }
+
+    pub fn toggle_comment(&mut self) -> io::Result<()> {
+        let (marker, prefix) = match self.lang() {
+            "Python" | "TOML" | "YAML" => ("#", "# "),
+            "Rust" => ("//", "// "),
+            _ => {
+                return Err(io::Error::other(
+                    "Комментарии доступны для Python, Rust, TOML и YAML",
+                ));
+            }
+        };
+        let rows = self.selected_rows();
+        let single = rows.start() == rows.end();
+        let uncomment = self.lines[rows]
+            .iter()
+            .map(|s| s.trim_start_matches([' ', '\t']))
+            .filter(|s| single || !s.is_empty())
+            .all(|s| s.starts_with(marker));
+        self.edit_rows(|line| {
+            let code = line.trim_start_matches([' ', '\t']);
+            let at = line.len() - code.len();
+            if code.is_empty() && !single {
+                (0, 0, "")
+            } else if uncomment {
+                (at, marker.len() + usize::from(code.starts_with(prefix)), "")
+            } else {
+                (at, 0, prefix)
+            }
+        });
+        Ok(())
+    }
+
+    pub fn indent(&mut self, size: usize, less: bool) {
+        let spaces = " ".repeat(size);
+        let block = self.anchor.is_some_and(|a| a.row() != self.y);
+        self.edit_rows(|line| {
+            if less {
+                let count = if line.starts_with('\t') {
+                    1
+                } else {
+                    line.bytes().take(size).take_while(|&b| b == b' ').count()
+                };
+                (0, count, "")
+            } else if block && line.is_empty() {
+                (0, 0, "")
+            } else {
+                (0, 0, &spaces)
+            }
+        });
+    }
+
+    pub fn back_tab(&mut self, size: usize) {
+        let at = byte(self.line(), self.x);
+        let before = &self.line()[..at];
+        if !before.trim().is_empty() && before.ends_with(&" ".repeat(size)) {
+            let mut line = self.line().to_owned();
+            line.replace_range(at - size..at, "");
+            self.replace(self.y, 1, vec![line], (self.y, self.x - size));
+        } else {
+            self.indent(size, true);
+        }
+    }
+
+    pub fn substitute(&mut self, old: &str, new: &str) -> usize {
+        let Some(start) = self.lines.iter().position(|s| s.contains(old)) else {
+            return 0;
+        };
+        let end = self.lines.iter().rposition(|s| s.contains(old)).unwrap();
+        let mut count = 0;
+        let lines = self.lines[start..=end]
+            .iter()
+            .map(|line| {
+                count += line.matches(old).count();
+                line.replace(old, new)
+            })
+            .collect();
+        self.replace(start, end - start + 1, lines, (self.y, self.x));
+        count
+    }
+    pub fn move_rows(&mut self, down: bool) {
+        let (first, last) = self.selected_rows().into_inner();
+        let end = self.lines.len() - usize::from(self.lines.last().is_some_and(String::is_empty));
+        if last >= end || (down && last + 1 >= end) || (!down && first == 0) {
+            return;
+        }
+        let (start, neighbor, dest, step) = if down {
+            (first, last + 1, first, 1)
+        } else {
+            (first - 1, first - 1, last, -1)
+        };
+        let shift = |y: usize| y.saturating_add_signed(step);
+        let count = last - first + 2;
+        let mut lines = self.lines[start..start + count].to_vec();
+        if down {
+            lines.rotate_right(1);
+        } else {
+            lines.rotate_left(1);
+        }
+        let anchor = self.anchor;
+        self.replace(start, count, lines, (shift(self.y), self.x));
+        self.anchor = anchor.map(|a| match a {
+            Selection::Lines(y) => Selection::Lines(shift(y)),
+            Selection::Text(y, x) => Selection::Text(shift(y), x),
+        });
+        self.points = self
+            .points
+            .iter()
+            .map(|&y| {
+                if y == neighbor {
+                    dest
+                } else if (first..=last).contains(&y) {
+                    shift(y)
+                } else {
+                    y
+                }
+            })
+            .collect();
+    }
+    pub fn open_above(&mut self) {
+        let indent: String = self
+            .line()
+            .chars()
+            .take_while(|c| c.is_whitespace())
+            .collect();
+        let x = indent.chars().count();
+        self.replace(self.y, 0, vec![indent], (self.y, x));
+    }
+    pub fn newline(&mut self, tab_size: usize, auto_pairs: bool) {
+        let indent: String = self
+            .line()
+            .chars()
+            .take(self.x)
+            .take_while(|c| c.is_whitespace())
+            .collect();
+        let extra = if self.line()[..byte(self.line(), self.x)]
+            .trim_end()
+            .ends_with(['{', ':', '[', '('])
+        {
+            " ".repeat(tab_size)
+        } else {
+            String::new()
+        };
+        if auto_pairs && matches!(self.empty_pair(), Some('(' | '[' | '{')) {
+            self.insert(&format!("\n{indent}{extra}\n{indent}"));
+            self.go(self.y - 1, indent.chars().count() + tab_size);
+        } else {
+            self.insert(&format!("\n{indent}{extra}"));
+        }
+    }
+    pub fn paste(&mut self, register: &Register, below: bool) {
+        let text = match register {
+            Register::Text(s) if !below => return self.insert_at(self.x + 1, s),
+            Register::Lines(s) | Register::Text(s) => s,
+        };
+        let row = self.y + 1;
+        // The last empty entry represents a trailing newline. Keep it intact.
+        let fill = below && row + 1 < self.lines.len() && self.lines[row].is_empty();
+        let lines = text.split('\n').map(String::from).collect();
+        self.replace(row, usize::from(fill), lines, (row, 0));
+    }
+    pub fn erase(&mut self, back: bool) {
+        if (back && self.x == 0) || (!back && self.x == self.len()) {
+            if back && self.y == 0 {
+                return;
+            }
+            let i = self.y - usize::from(back);
+            if i + 1 >= self.lines.len() {
+                return;
+            }
+            self.replace(
+                i,
+                2,
+                vec![format!("{}{}", self.lines[i], self.lines[i + 1])],
+                (i, self.lines[i].chars().count()),
+            );
+        } else {
+            let x = self.x - usize::from(back);
+            let mut line = self.line().to_owned();
+            line.remove(byte(&line, x));
+            self.replace(self.y, 1, vec![line], (self.y, x));
+        }
+    }
+    pub fn find(&mut self, reverse: bool) -> bool {
+        let Some(query) = &self.query else {
+            return false;
+        };
+        let start = byte(self.line(), self.x);
+        for n in 0..=self.lines.len() {
+            let step = if reverse { self.lines.len() - n } else { n };
+            let y = (self.y + step) % self.lines.len();
+            let line = &self.lines[y];
+            let hit = if reverse {
+                query
+                    .find_iter(line)
+                    .take_while(|m| n != 0 || m.start() < start)
+                    .last()
+            } else {
+                query.find_iter(line).find(|m| n != 0 || m.start() > start)
+            };
+            if let Some(m) = hit {
+                self.go(y, line[..m.start()].chars().count());
+                return true;
+            }
+        }
+        false
+    }
+    pub fn yaml_at_top(&mut self) -> Option<crate::syntax::Yaml> {
+        (self.lang() == "YAML").then(|| self.yaml.before(&self.lines, self.top))
+    }
+
+    pub fn lang(&self) -> &'static str {
+        match self.path.extension().and_then(|s| s.to_str()) {
+            Some("rs") => "Rust",
+            Some("py" | "pyw" | "pyi") => "Python",
+            Some("toml") => "TOML",
+            Some(ext) if ext.eq_ignore_ascii_case("yml") || ext.eq_ignore_ascii_case("yaml") => {
+                "YAML"
+            }
+            Some("json") => "JSON",
+            Some("md" | "markdown") => "Markdown",
+            _ => "Text",
+        }
+    }
+}

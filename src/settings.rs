@@ -1,0 +1,446 @@
+use super::*;
+use serde_json::{Value, json};
+use std::{io::Write, sync::LazyLock};
+use tempfile::NamedTempFile;
+
+pub fn config_dir() -> io::Result<PathBuf> {
+    env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| env::var_os("HOME").map(|p| PathBuf::from(p).join(".config")))
+        .map(|p| p.join("ide"))
+        .ok_or_else(|| io::Error::other("Не найден домашний каталог"))
+}
+
+fn path() -> io::Result<PathBuf> {
+    Ok(config_dir()?.join("settings.json"))
+}
+
+static DEFAULTS: LazyLock<Value> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("../settings.json")).expect("settings.json")
+});
+
+pub struct Settings(pub Value);
+
+pub fn install_ty() -> io::Result<()> {
+    use std::process::Command;
+
+    let settings = Settings::load(&path()?)?;
+    let lsp = settings.section("lsp");
+    if lsp["enabled"] == false || lsp["ty"]["enabled"] == false {
+        println!("ty отключён в settings.json. Установка пропущена.");
+        return Ok(());
+    }
+
+    let available = || {
+        Command::new(settings.executable("ty"))
+            .arg("--version")
+            .status()
+            .is_ok_and(|status| status.success())
+    };
+    if available() {
+        return Ok(());
+    }
+    if let Some(bin) = settings.tool("ty").filter(|bin| *bin != "ty") {
+        return Err(io::Error::other(format!(
+            "Не удалось запустить {bin}. Проверьте tools.ty в settings.json."
+        )));
+    }
+
+    let home = env::var_os("HOME").ok_or_else(|| io::Error::other("Не задан HOME"))?;
+    println!("Устанавливаю ty через uv…");
+    let status = Command::new("uv")
+        .env("UV_TOOL_BIN_DIR", PathBuf::from(home).join(".local/bin"))
+        .args(["tool", "install", "ty"])
+        .status()
+        .map_err(|e| {
+            io::Error::other(format!(
+                "Не удалось запустить uv ({e}). Установите uv и повторите ide --install-ty."
+            ))
+        })?;
+    if !status.success() || !available() {
+        return Err(io::Error::other(
+            "ty недоступен. Проверьте вывод uv и повторите ide --install-ty.",
+        ));
+    }
+    Ok(())
+}
+
+fn with_defaults(value: &mut Value, defaults: &Value) {
+    if let Some(fields) = defaults.as_object() {
+        for (key, default) in fields {
+            if value.get(key).is_none() {
+                value[key] = default.clone();
+            } else if value[key].is_object() {
+                with_defaults(&mut value[key], default);
+            }
+        }
+    }
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self(DEFAULTS.clone())
+    }
+}
+
+impl Settings {
+    fn parse(text: &str) -> io::Result<Self> {
+        let data: Value = serde_json::from_str(text)
+            .map_err(|e| io::Error::other(format!("settings.json · {e}")))?;
+        if !data.is_object() {
+            return Err(io::Error::other("settings.json · ожидается объект JSON"));
+        }
+        for key in [
+            "lsp",
+            "ruff",
+            "lsp/rust_analyzer",
+            "lsp/ty",
+            "lsp/rust_analyzer/settings",
+            "lsp/ty/settings",
+            "lsp/ty/settings/configuration",
+            "lsp/ty/settings/configuration/environment",
+            "lsp/rust_analyzer/settings/diagnostics",
+        ] {
+            if data
+                .pointer(&format!("/{key}"))
+                .is_some_and(|v| !v.is_object())
+            {
+                return Err(io::Error::other(format!(
+                    "settings.json · {key} должен быть объектом"
+                )));
+            }
+        }
+        for key in [
+            "lsp/enabled",
+            "lsp/completion",
+            "lsp/diagnostics",
+            "lsp/rust_analyzer/enabled",
+            "lsp/ty/enabled",
+            "ruff/on_save",
+        ] {
+            if data
+                .pointer(&format!("/{key}"))
+                .is_some_and(|v| !v.is_boolean())
+            {
+                return Err(io::Error::other(format!(
+                    "settings.json · {key} ожидает true или false"
+                )));
+            }
+        }
+        if data["lsp"].get("idle_timeout").is_some_and(|v| !v.is_u64()) {
+            return Err(io::Error::other(
+                "settings.json · lsp.idle_timeout в целых секундах",
+            ));
+        }
+        if data["lsp"]["ty"]["settings"]
+            .get("diagnosticMode")
+            .is_some_and(|v| v != "openFilesOnly" && v != "off")
+        {
+            return Err(io::Error::other(
+                "settings.json · diagnosticMode допускает openFilesOnly или off",
+            ));
+        }
+        if data["ruff"].get("select").is_some_and(|v| {
+            !v.as_array().is_some_and(|a| {
+                !a.is_empty()
+                    && a.iter().all(|v| {
+                        v.as_str().is_some_and(|s| {
+                            !s.is_empty() && s.bytes().all(|c| c.is_ascii_alphanumeric())
+                        })
+                    })
+            })
+        }) {
+            return Err(io::Error::other(
+                "settings.json · ruff.select ожидает список правил",
+            ));
+        }
+        if let Some(projects) = data.get("projects") {
+            let projects = projects
+                .as_object()
+                .ok_or_else(|| io::Error::other("settings.json · projects должен быть объектом"))?;
+            for (root, p) in projects {
+                if !p.is_object()
+                    || !(p["venv"].is_null() || p["venv"].as_str().is_some_and(|s| !s.is_empty()))
+                    || p.get("source_roots").is_some_and(|v| {
+                        !v.as_array().is_some_and(|a| {
+                            a.iter()
+                                .all(|s| s.as_str().is_some_and(|path| !path.is_empty()))
+                        })
+                    })
+                {
+                    return Err(io::Error::other(format!(
+                        "settings.json · проверьте venv и source_roots для {root}"
+                    )));
+                }
+            }
+        }
+        if let Some(size) = data.get("tab_size")
+            && !matches!(size.as_u64(), Some(1..=8))
+        {
+            return Err(io::Error::other("settings.json · tab_size от 1 до 8"));
+        }
+        for key in ["auto_pairs", "highlight_unused"] {
+            if data.get(key).is_some_and(|v| !v.is_boolean()) {
+                return Err(io::Error::other(format!(
+                    "settings.json · {key} ожидает true или false"
+                )));
+            }
+        }
+        for group in ["layout", "tools"] {
+            let Some(values) = data.get(group) else {
+                continue;
+            };
+            if !values.is_object() {
+                return Err(io::Error::other(format!(
+                    "settings.json · {group} должен быть объектом"
+                )));
+            }
+            for key in DEFAULTS[group].as_object().unwrap().keys() {
+                let v = &values[key];
+                if v.is_null() {
+                    continue;
+                }
+                let valid = if group == "layout" {
+                    matches!(v.as_u64(), Some(1..=65535))
+                } else {
+                    v.as_str().is_some_and(|s| !s.trim().is_empty())
+                };
+                if !valid {
+                    return Err(io::Error::other(format!(
+                        "settings.json · неверное значение {group}.{key}"
+                    )));
+                }
+            }
+        }
+        Ok(Self(data))
+    }
+
+    fn load(file: &Path) -> io::Result<Self> {
+        match fs::read_to_string(file) {
+            Ok(text) => Self::parse(&text),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let mut settings = Self::default();
+                let mut legacy = file.with_file_name("config.toml");
+                if !legacy.exists()
+                    && let Some(home) = env::var_os("HOME")
+                {
+                    legacy = PathBuf::from(home).join(".config/ide/config.toml");
+                }
+                if let Ok(text) = fs::read_to_string(legacy)
+                    && let Ok(old) = text.parse::<toml::Table>()
+                    && let Some(n) = old.get("tab_size").and_then(toml::Value::as_integer)
+                {
+                    settings.0["tab_size"] = json!(n.clamp(1, 8));
+                }
+                settings.write(file, true)?;
+                Ok(settings)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn write(&self, file: &Path, create: bool) -> io::Result<()> {
+        let parent = file.parent().unwrap();
+        fs::create_dir_all(parent)?;
+        let mut tmp = NamedTempFile::new_in(parent)?;
+        serde_json::to_writer_pretty(&mut tmp, &self.0)?;
+        writeln!(tmp)?;
+        if create {
+            tmp.persist_noclobber(file)?;
+        } else {
+            tmp.persist(file)?;
+        }
+        Ok(())
+    }
+
+    pub fn tab_size(&self) -> usize {
+        self.0["tab_size"].as_u64().unwrap_or(4) as usize
+    }
+
+    pub fn tool(&self, name: &str) -> Option<&str> {
+        self.0["tools"][name].as_str()
+    }
+
+    pub fn section(&self, key: &str) -> Value {
+        let mut section = self.0[key].clone();
+        with_defaults(&mut section, &DEFAULTS[key]);
+        section
+    }
+
+    pub fn executable(&self, key: &str) -> PathBuf {
+        if let Some(path) = self.tool(key) {
+            return path.into();
+        }
+        let name = key.replace('_', "-");
+        if let Some(home) = env::var_os("HOME") {
+            for dir in [".local/share/nvim/mason/bin", ".local/bin"] {
+                let path = Path::new(&home).join(dir).join(&name);
+                if path.is_file() {
+                    return path;
+                }
+            }
+        }
+        name.into()
+    }
+}
+
+impl App {
+    pub fn reload_settings(&mut self) -> io::Result<()> {
+        let file = path()?;
+        self.apply_settings(Settings::load(&file)?);
+        self.lsp.retry();
+        self.update_settings_tab(&file)?;
+        self.message = format!("Настройки загружены · {}", file.display());
+        Ok(())
+    }
+
+    pub fn open_settings(&mut self) -> io::Result<()> {
+        let file = path()?;
+        if !file.exists() {
+            self.reload_settings()?;
+        }
+        if !self.tabs.iter().any(|b| b.path == file && b.dirty()) {
+            let latest = Settings::load(&file)?;
+            let mut next = latest.0.clone();
+            for key in ["lsp", "ruff", "tools"] {
+                next[key] = latest.section(key);
+            }
+            if next != latest.0 {
+                Settings(next).write(&file, false)?;
+                self.reload_settings()?;
+            }
+        }
+        self.open(&file)?;
+        self.panel = None;
+        self.message = format!("Ctrl+S применить · {}", file.display());
+        Ok(())
+    }
+
+    fn update_settings_tab(&mut self, file: &Path) -> io::Result<()> {
+        if let Some(b) = self.tabs.iter_mut().find(|b| b.path == file && !b.dirty()) {
+            let mut next = Buffer::load(file)?;
+            next.go(b.y, b.x);
+            *b = next;
+        }
+        Ok(())
+    }
+
+    pub fn save_buffer(&mut self, index: usize) -> io::Result<()> {
+        let b = &mut self.tabs[index];
+        if b.dirty() && path().is_ok_and(|p| p == b.path) {
+            let settings = Settings::parse(&b.lines.join("\n"))?;
+            b.save()?;
+            self.apply_settings(settings);
+        } else {
+            let check =
+                b.dirty() && b.lang() == "Python" && self.settings.0["ruff"]["on_save"] != false;
+            b.save()?;
+            if check {
+                self.ruff.enqueue(b);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn save_all(&mut self) -> io::Result<()> {
+        for i in 0..self.tabs.len() {
+            self.save_buffer(i)?;
+        }
+        Ok(())
+    }
+
+    pub fn change_settings(&mut self, edit: impl FnOnce(&mut Value)) -> io::Result<()> {
+        let file = path()?;
+        if self.tabs.iter().any(|b| b.path == file && b.dirty()) {
+            return Err(io::Error::other("Сначала сохраните правки в settings.json"));
+        }
+        let mut latest = Settings::load(&file)?;
+        edit(&mut latest.0);
+        latest.write(&file, false)?;
+        self.apply_settings(latest);
+        self.update_settings_tab(&file)
+    }
+
+    fn apply_settings(&mut self, next: Settings) {
+        let old = &self.settings.0;
+        let reset_ruff =
+            old["ruff"] != next.0["ruff"] || self.settings.tool("ruff") != next.tool("ruff");
+        let before = self.settings.section("lsp");
+        let after = next.section("lsp");
+        let both =
+            before["enabled"] != after["enabled"] || before["diagnostics"] != after["diagnostics"];
+        let python = both
+            || before["ty"] != after["ty"]
+            || old["projects"] != next.0["projects"]
+            || self.settings.tool("python") != next.tool("python")
+            || self.settings.tool("ty") != next.tool("ty");
+        let rust = both
+            || before["rust_analyzer"] != after["rust_analyzer"]
+            || self.settings.tool("rust_analyzer") != next.tool("rust_analyzer");
+        if rust || python {
+            self.reset_servers(rust, python);
+        }
+        if reset_ruff {
+            self.ruff = Default::default();
+            for tab in &mut self.tabs {
+                tab.diagnostics.retain(|d| d.source != "ruff");
+            }
+        }
+        self.settings = next;
+    }
+
+    pub fn save_layout(&mut self, original: Option<&Value>) -> io::Result<()> {
+        let layout = self.settings.0["layout"].clone();
+        self.change_settings(|latest| {
+            for key in DEFAULTS["layout"].as_object().unwrap().keys() {
+                match original {
+                    Some(old) if old[key] == layout[key] => continue,
+                    Some(_) => latest["layout"][key] = layout[key].clone(),
+                    None => latest["layout"][key] = Value::Null,
+                }
+            }
+        })?;
+        self.message = if original.is_some() {
+            "Размеры сохранены в settings.json"
+        } else {
+            "Автоматические размеры восстановлены"
+        }
+        .into();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_validate_layout_and_tools() {
+        for input in [
+            "[]",
+            r#"{"layout": 1}"#,
+            r#"{"layout": {"git_height": -1}}"#,
+            r#"{"layout": {"sidebar_width": 1.5}}"#,
+            r#"{"tab_size": 0}"#,
+            r#"{"highlight_unused": 1}"#,
+            r#"{"auto_pairs": "false"}"#,
+            r#"{"tools": {"python": ""}}"#,
+            r#"{"lsp": {"enabled": "true"}}"#,
+            r#"{"lsp": {"idle_timeout": -1}}"#,
+            r#"{"lsp": {"ty":{"settings":{"diagnosticMode":"workspace"}}}}"#,
+            r#"{"lsp": {"ty":{"settings":{"configuration":42}}}}"#,
+            r#"{"ruff":{"on_save":1}}"#,
+            r#"{"ruff":{"select":["--fix"]}}"#,
+        ] {
+            assert!(Settings::parse(input).is_err(), "{input}");
+        }
+        let settings = Settings::parse(r#"{"tools":{"python":"/my/env/bin/python"}}"#).unwrap();
+        assert_eq!(
+            settings.python(Path::new(".")),
+            Path::new("/my/env/bin/python")
+        );
+        assert_eq!(settings.tab_size(), 4);
+        assert!(settings.tool("lldb_dap").is_none());
+    }
+}

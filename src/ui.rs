@@ -1,0 +1,1398 @@
+use super::*;
+use diff::Version;
+use projects::{BUTTON_WIDTH, Page};
+use resize::Divider;
+use std::fmt::Write as _;
+use std::io::Write;
+use syntax::*;
+use terminal::{columns, width};
+const BG: u8 = 234;
+const BAR: u8 = 235;
+const SELECT: u8 = 237;
+const RED: u8 = 210;
+
+fn file_search_button(side: usize) -> &'static str {
+    if side >= 24 { " / Поиск " } else { " / " }
+}
+
+fn path_tail(path: &str, limit: usize) -> String {
+    let mut remaining = columns(path);
+    if remaining <= limit {
+        return path.to_owned();
+    }
+    for (offset, ch) in path.char_indices() {
+        remaining -= width(ch);
+        if remaining < limit {
+            return format!("…{}", &path[offset + ch.len_utf8()..]);
+        }
+    }
+    String::new()
+}
+
+struct Screen {
+    data: String,
+    w: usize,
+    h: usize,
+    cursor: Option<(usize, usize)>,
+}
+impl Screen {
+    fn at(&mut self, x: usize, y: usize, fg: u8, bg: u8) {
+        write!(
+            self.data,
+            "\x1b[{};{}H\x1b[38;5;{};48;5;{}m",
+            y + 1,
+            x + 1,
+            fg,
+            bg
+        )
+        .unwrap()
+    }
+    fn text(&mut self, x: usize, y: usize, n: usize, fg: u8, bg: u8, s: &str) {
+        if x >= self.w || y >= self.h || n == 0 {
+            return;
+        }
+        self.at(x, y, fg, bg);
+        let mut left = n.min(self.w - x);
+        for c in s.chars() {
+            let size = width(c);
+            if size > left {
+                break;
+            }
+            left -= size;
+            if c == '\t' {
+                self.data.push_str("    ")
+            } else {
+                self.data.push(if c.is_control() { '�' } else { c })
+            }
+        }
+        self.data.extend(std::iter::repeat_n(' ', left))
+    }
+    fn line(&mut self, y: usize, fg: u8, bg: u8, s: &str) {
+        self.text(0, y, self.w, fg, bg, s)
+    }
+    fn flush(mut self) -> io::Result<()> {
+        if let Some((x, y)) = self.cursor
+            && x < self.w
+            && y < self.h
+        {
+            write!(self.data, "\x1b[{};{}H\x1b[?25h", y + 1, x + 1).unwrap()
+        }
+        let mut out = io::stdout().lock();
+        out.write_all(self.data.as_bytes())?;
+        out.flush()
+    }
+}
+impl App {
+    pub fn draw(&mut self) -> io::Result<()> {
+        let (w, h) = self.size;
+        let mut s = Screen {
+            data: "\x1b[?25l\x1b[0m\x1b[48;5;234m\x1b[2J".into(),
+            w,
+            h,
+            cursor: None,
+        };
+        if w < 48 || h < 12 {
+            s.line(0, GOLD, BG, "Минимум 48×12 · Ctrl+q");
+            return s.flush();
+        }
+        let (side, bottom) = self.layout();
+        let reading_help = self.panel == Some(Panel::Help) && self.focus == Focus::Panel;
+        let mut unused_hint = String::new();
+        let name = self
+            .tree
+            .root
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy();
+        s.line(0, TEXT, BAR, &format!("           {name}"));
+        if w >= 80 {
+            let venv = self.settings.venv(&self.tree.root);
+            let label = venv
+                .as_deref()
+                .and_then(Path::file_name)
+                .and_then(|s| s.to_str())
+                .unwrap_or("авто");
+            s.text(
+                w - 61,
+                0,
+                22,
+                CYAN,
+                BAR,
+                &format!(" Py ▾ {}", path_tail(label, 15)),
+            );
+        }
+        s.text(
+            0,
+            0,
+            BUTTON_WIDTH,
+            BG,
+            BLUE,
+            if self.menu.is_some() {
+                "📂 Open ▴"
+            } else {
+                "📂 Open ▾"
+            },
+        );
+        s.text(
+            w - 39,
+            0,
+            9,
+            GREEN,
+            BAR,
+            if self.job.is_some() {
+                " ■ Stop"
+            } else {
+                " ▶ Run"
+            },
+        );
+        s.text(w - 30, 0, 10, GOLD, BAR, " ◆ Debug");
+        s.text(
+            w - 20,
+            0,
+            20,
+            PURPLE,
+            BAR,
+            &format!(" Git  {}", self.git.branch),
+        );
+        let finding_file = self
+            .prompt
+            .as_ref()
+            .is_some_and(|p| matches!(p.ask, Ask::Explorer));
+        if side > 0 && !finding_file {
+            let sources = self.settings.sources(&self.tree.root);
+            let focused = self.focus == Focus::Tree;
+            let mut header = if self.tree.marked.is_empty() {
+                "  PROJECT".to_string()
+            } else {
+                format!("  PROJECT  ✓ {}", self.tree.marked.len())
+            };
+            header.replace_range(
+                ..1,
+                if sources.contains(&self.tree.root) {
+                    "◆"
+                } else {
+                    "◇"
+                },
+            );
+            s.text(0, 1, side, if focused { BLUE } else { DIM }, BAR, &header);
+            let button = file_search_button(side);
+            let size = columns(button);
+            s.text(side - size - 1, 1, size, CYAN, SELECT, button);
+            if !reading_help {
+                self.tree.top = self
+                    .tree
+                    .top
+                    .min(self.tree.index)
+                    .max((self.tree.index + 1).saturating_sub(bottom - 2));
+            }
+            for y in 2..bottom {
+                let i = self.tree.top + y - 2;
+                if let Some((p, depth, d)) = self.tree.rows.get(i) {
+                    let selected = i == self.tree.index;
+                    let marked = self.tree.marked.contains(p);
+                    let source = *d && sources.contains(p);
+                    let mark = if *d {
+                        if self.tree.open.contains(p) {
+                            "▾"
+                        } else {
+                            "▸"
+                        }
+                    } else if self.tabs.iter().any(|b| b.path == *p && b.dirty()) {
+                        "●"
+                    } else {
+                        " "
+                    };
+                    s.text(
+                        0,
+                        y,
+                        side - 1,
+                        if source {
+                            CYAN
+                        } else if marked {
+                            GREEN
+                        } else if *d {
+                            BLUE
+                        } else {
+                            TEXT
+                        },
+                        if selected && focused { SELECT } else { BAR },
+                        &format!(
+                            "{}{}{} {}",
+                            if source {
+                                "◆"
+                            } else if *d {
+                                "◇"
+                            } else if marked {
+                                "☑"
+                            } else {
+                                "☐"
+                            },
+                            "  ".repeat(*depth),
+                            mark,
+                            p.file_name().unwrap().to_string_lossy()
+                        ),
+                    );
+                } else {
+                    s.text(0, y, side - 1, TEXT, BAR, "")
+                }
+            }
+        }
+        if side > 0 {
+            self.draw_divider(&mut s, side, 1, bottom);
+        }
+        self.tab_areas.clear();
+        let mut x = side;
+        let tabs = self.tab_labels(false);
+        let active = self.view_index();
+        let mut start = active;
+        let tab_width = |label: &str| columns(label) + 4;
+        let mut total = tabs.get(start).map_or(0, |t| tab_width(t));
+        while start > 0 && total + tab_width(&tabs[start - 1]) <= w - side {
+            start -= 1;
+            total += tab_width(&tabs[start]);
+        }
+        for (i, t) in tabs.iter().enumerate().skip(start) {
+            if w - x < 5 {
+                break;
+            }
+            let n = tab_width(t).min(w - x);
+            self.tab_areas.push((x, x + n, i));
+            let bg = if i == active { SELECT } else { BAR };
+            s.text(
+                x,
+                1,
+                n - 3,
+                if i == active { BLUE } else { DIM },
+                bg,
+                &format!(" {t}"),
+            );
+            s.text(x + n - 3, 1, 3, TEXT, bg, " × ");
+            x += n
+        }
+        if self.view != View::File {
+            self.draw_review(&mut s, bottom);
+        } else if let Some(b) = self.tabs.get_mut(self.tab) {
+            let height = bottom - 2;
+            let code = side + 8;
+            if !reading_help {
+                b.follow(height, w - code);
+            }
+            let mut yaml = b.yaml_at_top();
+            let analysis = (!self.insert && self.settings.0["highlight_unused"] != false)
+                .then(|| b.analysis());
+            for (row, line) in b.lines.iter().enumerate().skip(b.top).take(height) {
+                let y = 2 + row - b.top;
+                let issues = b.row_diagnostics(row);
+                let error = issues.iter().any(|d| d.error);
+                if row == b.y && !issues.is_empty() {
+                    let d = issues
+                        .iter()
+                        .min_by_key(|d| (d.col.abs_diff(b.x), !d.error))
+                        .unwrap();
+                    let _ = write!(unused_hint, " {} · {}", d.source, d.message);
+                }
+                let warnings = analysis.and_then(|index| index.unused.get(&row));
+                if row == b.y
+                    && let Some(warnings) = warnings
+                {
+                    unused_hint.push_str(" Нет обращений в файле");
+                    for warning in warnings {
+                        let _ = write!(
+                            unused_hint,
+                            " · {} {}",
+                            warning.kind,
+                            &line[warning.span.clone()]
+                        );
+                    }
+                }
+                let stopped = self.debug.paused
+                    && self
+                        .debug
+                        .pause()
+                        .location
+                        .as_ref()
+                        .is_some_and(|(path, n)| *path == b.path && *n == row);
+                let selection = b.selected_columns(row);
+                let bg = if matches!(b.anchor, Some(Selection::Lines(_)))
+                    && b.selected_rows().contains(&row)
+                {
+                    24
+                } else if stopped {
+                    58
+                } else if row == b.y {
+                    BAR
+                } else {
+                    BG
+                };
+                let bp = b.points.contains(&row);
+                s.text(
+                    side,
+                    y,
+                    8,
+                    if bp || error {
+                        RED
+                    } else if stopped || !issues.is_empty() || warnings.is_some() {
+                        GOLD
+                    } else if row == b.y {
+                        TEXT
+                    } else {
+                        DIM
+                    },
+                    bg,
+                    &format!(
+                        "{}{:>5}  ",
+                        if stopped && self.debug.in_history() {
+                            "◀"
+                        } else if stopped {
+                            "▶"
+                        } else if bp {
+                            "●"
+                        } else if !issues.is_empty() || warnings.is_some() {
+                            "!"
+                        } else {
+                            " "
+                        },
+                        row + 1
+                    ),
+                );
+                if bg != BG {
+                    s.text(code, y, w - code, TEXT, bg, "")
+                }
+                let mut col = 0;
+                let mut pos = 0;
+                let mut character = 0;
+                let mut matches = b.query.iter().flat_map(|query| query.find_iter(line));
+                let mut selected = matches.next();
+                s.at(code, y, TEXT, bg);
+                let draw_token = |token: &str, color| {
+                    let mut style = None;
+                    for c in token.chars() {
+                        if col >= b.left + w - code {
+                            break;
+                        }
+                        let size = width(c);
+                        if col >= b.left && col + size <= b.left + w - code {
+                            while selected.is_some_and(|m| m.end() <= pos) {
+                                selected = matches.next()
+                            }
+                            let active = selected.is_some_and(|m| m.start() <= pos);
+                            let colors =
+                                if selection.as_ref().is_some_and(|r| r.contains(&character)) {
+                                    (TEXT, 24)
+                                } else if active {
+                                    (BG, GOLD)
+                                } else if warnings.is_some_and(|list| {
+                                    list.iter().any(|entry| entry.span.contains(&pos))
+                                }) {
+                                    (DIM, bg)
+                                } else {
+                                    (color, bg)
+                                };
+                            if style != Some(colors) {
+                                s.at(code + col - b.left, y, colors.0, colors.1);
+                                style = Some(colors)
+                            }
+                            if c == '\t' {
+                                s.data.push_str("    ")
+                            } else {
+                                s.data.push(if c.is_control() { '�' } else { c })
+                            }
+                        }
+                        col += size;
+                        character += 1;
+                        pos += c.len_utf8()
+                    }
+                };
+                if let Some(state) = &mut yaml {
+                    state.spans(line, draw_token);
+                } else {
+                    spans(b.lang(), line, draw_token);
+                }
+                if col >= b.left
+                    && col < b.left + w - code
+                    && selection.is_some_and(|r| r.contains(&character))
+                {
+                    s.text(code + col - b.left, y, 1, TEXT, 24, " ");
+                }
+            }
+            if self.focus == Focus::Editor {
+                let (x, y) = (code + b.col() - b.left, 2 + b.y - b.top);
+                s.cursor = Some((x, y));
+                if self.insert
+                    && let Some(menu) = &mut self.completion
+                {
+                    let below = bottom.saturating_sub(y + 1);
+                    let above = y.saturating_sub(2);
+                    let count = menu.items.len().min(7).min(below.max(above));
+                    if count > 0 {
+                        let first = (menu.selected + 1).saturating_sub(count);
+                        let top = if below >= count { y + 1 } else { y - count };
+                        let width = (menu
+                            .items
+                            .iter()
+                            .map(|name| columns(name))
+                            .max()
+                            .unwrap_or_default()
+                            + 7)
+                        .clamp(16, 44)
+                        .min(w - code);
+                        let left = x.min(w - width);
+                        menu.area = Some((left, top, width, count, first));
+                        for (i, name) in menu.items.iter().enumerate().skip(first).take(count) {
+                            let selected = i == menu.selected;
+                            let bg = if selected { BLUE } else { SELECT };
+                            let keyword = syntax::keywords(b.lang()).contains(&name.as_str());
+                            let fg = if selected {
+                                BG
+                            } else if keyword {
+                                PURPLE
+                            } else {
+                                CYAN
+                            };
+                            s.text(
+                                left,
+                                top + i - first,
+                                width,
+                                fg,
+                                bg,
+                                &format!(
+                                    " {} {}",
+                                    if i >= menu.local_count {
+                                        "lsp"
+                                    } else if keyword {
+                                        "key"
+                                    } else {
+                                        "var"
+                                    },
+                                    name
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+        } else {
+            let y = bottom / 2;
+            for (i, label) in [
+                "  IDE  /  Rust + Python",
+                "  Space f f   Открыть файл",
+                "  Space f g   Поиск текста",
+                "  Space g g   Git",
+                "  Space h     Все команды",
+                "  Space z     Размеры панелей",
+                "  Space ,     Настройки",
+            ]
+            .iter()
+            .enumerate()
+            {
+                if y + i < bottom {
+                    s.text(
+                        side + 3,
+                        y + i,
+                        w - side - 3,
+                        if i == 0 { BLUE } else { DIM },
+                        BG,
+                        label,
+                    )
+                }
+            }
+        }
+        if let Some(panel) = self.panel {
+            self.draw_panel(&mut s, panel, bottom)
+        }
+        let visual = self.focus == Focus::Editor
+            && self.view == View::File
+            && self.tabs.get(self.tab).is_some_and(|b| b.anchor.is_some());
+        let mode = if self.insert {
+            " INSERT "
+        } else if visual {
+            " VISUAL "
+        } else {
+            match self.focus {
+                Focus::Editor if self.view == View::Diff => " DIFF   ",
+                Focus::Editor if self.view == View::History => " LOG    ",
+                Focus::Editor => " NORMAL ",
+                Focus::Tree => " FILES  ",
+                Focus::Panel => " PANEL  ",
+            }
+        };
+        s.line(h - 2, TEXT, BAR, "");
+        s.text(
+            0,
+            h - 2,
+            8,
+            BG,
+            if self.insert { GREEN } else { BLUE },
+            mode,
+        );
+        if self.panel == Some(Panel::Git) && self.focus == Focus::Panel {
+            let tree = &self.git.changes;
+            if let Some(row) = tree.rows.get(tree.index) {
+                let path = match &row.entry {
+                    git::Entry::Header(_) => None,
+                    git::Entry::Folder(path) => Some(path),
+                    git::Entry::File(i) => Some(&self.git.files[*i].path),
+                };
+                let mode = if tree.filter.is_some() {
+                    "Фильтр"
+                } else {
+                    "Все"
+                };
+                let label = format!(
+                    "{mode} · {}   {}/{}   ",
+                    row.group.label(),
+                    tree.index + 1,
+                    tree.rows.len()
+                );
+                s.text(9, h - 2, w - 9, CYAN, BAR, &label);
+                let x = 9 + columns(&label);
+                if let Some(path) = path
+                    && x < w
+                {
+                    s.text(
+                        x,
+                        h - 2,
+                        w - x,
+                        TEXT,
+                        BAR,
+                        &path_tail(&path.to_string_lossy(), w - x),
+                    );
+                }
+            }
+        } else if self.view == View::Diff
+            && let Some(d) = &self.git.diff
+        {
+            let from = match &d.source.version {
+                Version::Work => "Индекс → рабочая копия".to_string(),
+                Version::Index => "HEAD → индекс".to_string(),
+                Version::Commit(id) => format!("{} · только чтение", &id[..8]),
+            };
+            s.text(
+                9,
+                h - 2,
+                w - 9,
+                TEXT,
+                BAR,
+                &format!("{from}   {}", d.source.path.display()),
+            );
+        } else if self.view == View::History {
+            s.text(
+                9,
+                h - 2,
+                w - 9,
+                TEXT,
+                BAR,
+                &format!("История · {}", self.git.branch),
+            );
+        } else if let Some(b) = self.tabs.get(self.tab) {
+            s.text(
+                9,
+                h - 2,
+                w - 38,
+                TEXT,
+                BAR,
+                &b.path
+                    .strip_prefix(&self.tree.root)
+                    .unwrap_or(&b.path)
+                    .to_string_lossy(),
+            );
+            s.text(
+                w - 29,
+                h - 2,
+                29,
+                CYAN,
+                BAR,
+                &format!("{}  UTF-8   {}:{}", b.lang(), b.y + 1, b.x + 1),
+            )
+        }
+        let hint = if self.completion.is_some() && self.insert {
+            " ↑ ↓ выбор   Enter принять   Ctrl+E скрыть   Esc NORMAL"
+        } else if self.panel == Some(Panel::Git) && self.focus != Focus::Panel {
+            " Git · просмотр   Space g g управление   Esc закрыть"
+        } else if self.insert {
+            " Ctrl+N / Ctrl+P подсказки   Ctrl+/ комментарий   Shift+Tab отступ   Esc NORMAL"
+        } else if visual {
+            " w/b по словам   e до конца слова   iw слово   y копировать   d вырезать   < > отступ   Esc снять"
+        } else if reading_help {
+            if w < 72 {
+                " ← → раздел   ↑ ↓ текст   PgUp/Dn   Esc назад"
+            } else {
+                " ← → раздел   ↑ ↓ прокрутка   PgUp/PgDn листать   Home/End   Esc назад"
+            }
+        } else if self.focus == Focus::Tree {
+            " / поиск файла   S Source   Space p v venv   v отметить   y копировать   p вставить   a файл   A папка   r имя   D удалить   Space h помощь"
+        } else if self.panel == Some(Panel::Git) && self.focus == Focus::Panel {
+            " 0 все  1 Staged  2 Unstaged  3 Untracked   Enter открыть   s stage/unstage   gg/G   PgUp/Dn   h история   Space h помощь"
+        } else if self.view == View::Diff {
+            " [ ] фрагменты   ↑ ↓ строки   ← → сдвиг   r обновить   Esc назад"
+        } else if self.view == View::History {
+            " Enter открыть   ↑ ↓ выбор   [ ] страницы   r обновить   Esc назад"
+        } else if self.debug.in_history() {
+            " ИСТОРИЯ · Space d l к текущей паузе   Shift+F10 / F10 шаги   Shift+F8 / F8 точки"
+        } else if self.panel == Some(Panel::Debug) && self.debug.paused {
+            " F10 шаг   Shift+F10 назад   F8 / Shift+F8 точки   F9 точка   F11 внутрь   Shift+F5 стоп"
+        } else if self.focus == Focus::Editor && !unused_hint.is_empty() {
+            &unused_hint
+        } else {
+            " w/b/e по словам   v выделить   V строки   P вставить ниже   Ctrl+/ комментарий   gd определение   / поиск   Space h помощь"
+        };
+        if self.resize.is_some() {
+            s.cursor = None;
+            s.line(h - 1, CYAN, SELECT, &self.resize_hint());
+        } else if let Some(search) = &self.search {
+            self.draw_search(&mut s, search);
+        } else if self.menu.is_some() {
+            self.draw_menu(&mut s);
+        } else if let Some(p) = &self.prompt
+            && matches!(p.ask, Ask::Tabs { .. } | Ask::Explorer)
+        {
+            self.draw_picker(&mut s, p);
+        } else if let Some(p) = &self.prompt {
+            let label = if matches!(p.ask, Ask::Venv) {
+                format!(
+                    " {} {}",
+                    p.label,
+                    path_tail(&p.text, w.saturating_sub(columns(&p.label) + 3))
+                )
+            } else {
+                format!(" {} {}", p.label, p.text)
+            };
+            s.line(h - 1, TEXT, SELECT, &label);
+            if matches!(p.ask, Ask::Discard) {
+                s.text(w - 14, h - 1, 7, BG, RED, " [Да] ");
+                s.text(w - 7, h - 1, 7, TEXT, BAR, " [Нет] ");
+                s.cursor = None;
+            } else {
+                s.cursor = Some((columns(&label).min(w - 1), h - 1));
+            }
+            let skip = (p.index / 7) * 7;
+            let items: Vec<_> = p.matches().skip(skip).take(7).collect();
+            for (i, item) in items.iter().enumerate() {
+                s.line(
+                    h - 2 - items.len() + i,
+                    TEXT,
+                    if i + skip == p.index { SELECT } else { BAR },
+                    &format!(
+                        "  {}",
+                        if matches!(p.ask, Ask::Venv) {
+                            path_tail(item, w - 2)
+                        } else {
+                            (*item).clone()
+                        }
+                    ),
+                )
+            }
+        } else if !self.prefix.is_empty() {
+            s.line(h - 1, BLUE, BG, &self.prefix.replace(' ', " Space "))
+        } else if !self.message.is_empty() {
+            s.line(h - 1, GOLD, BG, &self.message)
+        } else {
+            s.line(h - 1, DIM, BG, hint)
+        }
+        s.flush()
+    }
+    fn draw_picker(&self, s: &mut Screen, p: &Prompt) {
+        let (x, width, first, rows) = p.picker_layout(self);
+        let explorer = matches!(p.ask, Ask::Explorer);
+        let count = p.matches().count();
+        let prefix = if explorer {
+            s.text(
+                x,
+                1,
+                width,
+                BLUE,
+                BAR,
+                &format!(" {}  {count}/{}", p.label, p.items.len()),
+            );
+            " / ".to_string()
+        } else {
+            format!("  Вкладки  {count}/{}  │ Поиск  ", p.items.len())
+        };
+        let query = path_tail(&p.text, width.saturating_sub(columns(&prefix) + 1));
+        let label = format!("{prefix}{query}");
+        s.text(
+            x,
+            2,
+            width,
+            CYAN,
+            if explorer { SELECT } else { BAR },
+            &label,
+        );
+        s.cursor = Some((x + columns(&label).min(width - 1), 2));
+        let mut bottom = 3;
+        if count == 0 {
+            s.text(
+                x,
+                bottom,
+                width,
+                DIM,
+                SELECT,
+                if width < 20 {
+                    " Нет файлов"
+                } else {
+                    "  Ничего не найдено"
+                },
+            );
+            bottom += 1;
+        }
+        for (i, (index, label)) in p.filtered().enumerate().skip(first).take(rows) {
+            let marker = if explorer && i == p.index {
+                s.line(s.h - 2, TEXT, BAR, &path_tail(label, s.w));
+                "▸"
+            } else if !explorer && index == self.view_index() {
+                "✓"
+            } else {
+                " "
+            };
+            let (fg, bg) = if i == p.index {
+                (BG, BLUE)
+            } else {
+                (TEXT, SELECT)
+            };
+            s.text(
+                x,
+                bottom,
+                width,
+                fg,
+                bg,
+                &format!(" {marker} {}", path_tail(label, width - 4)),
+            );
+            bottom += 1;
+        }
+        if explorer {
+            for y in bottom..3 + rows {
+                s.text(x, y, width, TEXT, BAR, "");
+            }
+            s.line(
+                s.h - 1,
+                DIM,
+                BG,
+                " ↑ ↓ выбор   Enter открыть   → показать в дереве   Esc назад   Ctrl+U очистить",
+            );
+            return;
+        }
+        s.text(
+            x,
+            bottom,
+            width,
+            DIM,
+            BAR,
+            "  ↑ ↓ выбор   Enter открыть   Esc назад   Ctrl+U очистить   PgUp/Dn листать",
+        );
+    }
+
+    fn draw_search(&self, s: &mut Screen, search: &search::Search) {
+        let (top, first, rows) = search.layout(self.size.1);
+        let scope = if search.project {
+            "Проект"
+        } else {
+            "Файл"
+        };
+        let count = search.hits.len();
+        let suffix = if search.running() {
+            "…"
+        } else if count == search::LIMIT {
+            "+"
+        } else {
+            ""
+        };
+        let prefix = format!(" {scope} [{count}{suffix}]  ");
+        let label = format!(
+            "{prefix}{}",
+            path_tail(&search.text, s.w.saturating_sub(columns(&prefix) + 1))
+        );
+        s.line(top - 1, CYAN, SELECT, &label);
+        s.cursor = Some((columns(&label), top - 1));
+        for i in 0..rows {
+            if let Some(hit) = search.hits.get(first + i) {
+                let path = hit.path.strip_prefix(&self.tree.root).unwrap_or(&hit.path);
+                let name = path_tail(&path.to_string_lossy(), s.w / 3);
+                let location = format!(" {name}:{}:{}  ", hit.row + 1, hit.col + 1);
+                let x = columns(&location).min(s.w);
+                let bg = if search.index == first + i {
+                    SELECT
+                } else {
+                    BAR
+                };
+                s.text(0, top + i, x, BLUE, bg, &location);
+                s.text(x, top + i, s.w - x, TEXT, bg, &hit.preview);
+            } else {
+                let hint = if i != 0 {
+                    ""
+                } else if search.text.is_empty() {
+                    " Введите текст для поиска"
+                } else if search.running() {
+                    " Поиск…"
+                } else {
+                    " Ничего не найдено"
+                };
+                s.line(top + i, DIM, BAR, hint);
+            }
+        }
+        s.line(
+            s.h - 1,
+            DIM,
+            BG,
+            " ↑ ↓ выбор   Enter перейти   Tab файл/проект   Ctrl+U очистить   Esc закрыть",
+        )
+    }
+
+    fn draw_menu(&self, s: &mut Screen) {
+        let menu = self.menu.as_ref().unwrap();
+        let (w, top, first, count) = menu.layout(self.size);
+        s.cursor = None;
+        let hint = match &menu.page {
+            Page::Open => {
+                if s.w >= 72 {
+                    s.text(10, 0, s.w - 49, CYAN, SELECT, "  Поиск проектов…");
+                    s.cursor = Some((12, 0));
+                }
+                " Введите название проекта   ↑ ↓ выбор   Enter открыть"
+            }
+            Page::Recent(list) => {
+                let prefix = format!("  Projects  {}/{}  │ Поиск  ", menu.len(), list.total());
+                let query = path_tail(&list.query, w.saturating_sub(columns(&prefix) + 1));
+                let label = format!("{prefix}{query}");
+                s.text(0, 1, w, CYAN, SELECT, &label);
+                s.cursor = Some((columns(&label).min(w - 1), 1));
+                if let Some(path) = list.get(menu.index) {
+                    s.line(s.h - 2, TEXT, BAR, &path_tail(&path.to_string_lossy(), s.w));
+                } else {
+                    s.text(0, top, w, DIM, SELECT, "  Ничего не найдено");
+                }
+                " ↑ ↓ выбор   Enter открыть   Ctrl+U очистить   ← меню   Esc закрыть"
+            }
+            Page::Browse { dir, folders } => {
+                let prefix = "  Open project  │ Поиск / путь  ";
+                let label = format!(
+                    "{prefix}{}",
+                    path_tail(&folders.query, w - columns(prefix) - 1)
+                );
+                s.text(0, 1, w, CYAN, SELECT, &label);
+                s.cursor = Some((columns(&label), 1));
+                s.line(s.h - 2, TEXT, BAR, &path_tail(&dir.to_string_lossy(), s.w));
+                " ↑ ↓ выбрать   Enter открыть   → войти в папку   Ctrl+U очистить   Esc закрыть"
+            }
+        };
+        for i in first..menu.len().min(first + count) {
+            let label = match &menu.page {
+                Page::Open => {
+                    if i == 0 {
+                        "Open project".to_string()
+                    } else {
+                        "Projects          ▸".to_string()
+                    }
+                }
+                Page::Recent(list) => {
+                    let Some(path) = list.get(i) else { continue };
+                    let mark = if path == self.tree.root { "●" } else { " " };
+                    format!("{mark} {}", path_tail(&path.to_string_lossy(), w - 4))
+                }
+                Page::Browse { dir, folders, .. } => match i {
+                    0 => format!(
+                        "✓ Открыть эту папку  ({})",
+                        dir.file_name().unwrap_or_default().to_string_lossy()
+                    ),
+                    1 => "↑ ..".into(),
+                    _ => format!("▸ {}", folders.get(i - 2).unwrap().to_string_lossy()),
+                },
+            };
+            let (fg, bg) = if i == menu.index {
+                (BG, BLUE)
+            } else {
+                (TEXT, SELECT)
+            };
+            s.text(0, top + i - first, w, fg, bg, &format!("  {label}"));
+        }
+        s.line(s.h - 1, DIM, BG, hint);
+    }
+
+    fn draw_divider(&self, s: &mut Screen, split: usize, start: usize, end: usize) {
+        for y in start..end {
+            let fg = if self.resize.is_some() { CYAN } else { DIM };
+            s.text(split - 1, y, 1, fg, BAR, if y == start { "↔" } else { "│" });
+        }
+    }
+
+    fn draw_panel(&mut self, s: &mut Screen, p: Panel, head: usize) {
+        let n = s.h - 3 - head;
+        let w = s.w;
+        s.line(head, DIM, BAR, "");
+        for (i, (kind, label)) in [
+            (Panel::Output, " OUTPUT"),
+            (Panel::Debug, " DEBUG"),
+            (Panel::Git, " GIT"),
+            (Panel::Help, " HELP"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            s.text(
+                i * 10,
+                head,
+                10,
+                if p == *kind { BLUE } else { DIM },
+                if p == *kind { SELECT } else { BAR },
+                label,
+            )
+        }
+        if p == Panel::Git {
+            s.text(30, head, 12, CYAN, SELECT, " История h ");
+            if w >= 60 {
+                s.text(42, head, 10, DIM, BAR, " HELP");
+            }
+        }
+        let start = self.grip_start();
+        let grip = w - start - 4;
+        let fg = if self.resize.is_some() { CYAN } else { DIM };
+        s.text(start, head, grip, fg, BAR, &"─".repeat(grip));
+        s.text(start + (grip - 1) / 2, head, 1, fg, BAR, "↕");
+        s.text(w - 4, head, 4, DIM, BAR, " ×");
+        let y = head + 1;
+        match p {
+            Panel::Help => {
+                let lines = self.help.lines(w);
+                let count = n - 1;
+                let first = self.panel_scroll.min(lines.len().saturating_sub(count));
+                self.panel_scroll = first;
+                s.line(y, DIM, BAR, "");
+                for (x, label, active) in
+                    [(0, " ← IDE", !self.help.git), (10, " Git →", self.help.git)]
+                {
+                    let (fg, bg) = if active { (BG, BLUE) } else { (TEXT, SELECT) };
+                    s.text(x, y, 10, fg, bg, label);
+                }
+                s.text(
+                    22,
+                    y,
+                    w - 22,
+                    DIM,
+                    BAR,
+                    &format!(
+                        "Строки {}–{} из {}",
+                        first + 1,
+                        (first + count).min(lines.len()),
+                        lines.len()
+                    ),
+                );
+                for (i, line) in lines.iter().skip(first).take(count).enumerate() {
+                    let row = y + 1 + i;
+                    match line {
+                        help::Line::Heading(title) => {
+                            s.text(0, row, 2, BLUE, BAR, "▎");
+                            s.text(2, row, w - 2, BLUE, BAR, title);
+                        }
+                        help::Line::Entry(keys, text) => {
+                            s.text(2, row, help::DESCRIPTION - 3, CYAN, BG, keys);
+                            s.text(
+                                help::DESCRIPTION,
+                                row,
+                                w - help::DESCRIPTION,
+                                TEXT,
+                                BG,
+                                text,
+                            );
+                        }
+                    }
+                }
+            }
+            Panel::Debug if self.debug.paused => {
+                let mid = self.dimension(Divider::Variables);
+                self.draw_divider(s, mid, y, y + n);
+                let pause = self.debug.pause();
+                let label = if self.debug.in_history() {
+                    "ИСТОРИЯ · LOCALS"
+                } else {
+                    "LOCALS"
+                };
+                s.text(1, y, mid - 2, GOLD, BG, label);
+                s.text(mid, y, w - mid, CYAN, BG, "STACK");
+                self.panel_scroll = self.panel_scroll.min(
+                    pause
+                        .vars
+                        .len()
+                        .max(pause.stack.len())
+                        .saturating_sub(n - 1),
+                );
+                for (x, width, lines) in [(1, mid - 2, &pause.vars), (mid, w - mid, &pause.stack)] {
+                    for (i, line) in lines.iter().skip(self.panel_scroll).take(n - 1).enumerate() {
+                        s.text(x, y + 1 + i, width, TEXT, BG, line)
+                    }
+                }
+            }
+            _ => {
+                let mut left = 0;
+                let log = if p == Panel::Git {
+                    left = self.dimension(Divider::Files);
+                    use git::{Entry, Group};
+                    let tree = &mut self.git.changes;
+                    tree.follow(n);
+                    if tree.rows.is_empty() {
+                        s.text(0, y, left - 1, DIM, BAR, " Нет изменений")
+                    }
+                    for (i, row) in tree.rows.iter().enumerate().skip(tree.top).take(n) {
+                        let color = match row.group {
+                            Group::Staged => GREEN,
+                            Group::Unstaged => GOLD,
+                            Group::Untracked => CYAN,
+                        };
+                        let arrow = if tree.open(row) { "▾" } else { "▸" };
+                        let indent = " ".repeat((row.depth * 2).min(left.saturating_sub(12)));
+                        let label = match &row.entry {
+                            Entry::Header(count) => {
+                                format!(" {arrow} {} ({count})", row.group.label())
+                            }
+                            Entry::Folder(path) => format!(
+                                "{indent}{arrow} {}/",
+                                path.file_name().unwrap_or_default().to_string_lossy()
+                            ),
+                            Entry::File(index) => {
+                                let f = &self.git.files[*index];
+                                format!("{indent}{} {}", f.status, f.name())
+                            }
+                        };
+                        s.text(
+                            0,
+                            y + i - tree.top,
+                            left - 1,
+                            color,
+                            if i == tree.index { SELECT } else { BAR },
+                            &label,
+                        )
+                    }
+                    self.draw_divider(s, left, y, y + n);
+                    &mut self.git.log
+                } else {
+                    &mut self.log
+                };
+                log.scroll = log.scroll.min(log.lines.len().saturating_sub(n));
+                let start = log.lines.len().saturating_sub(n + log.scroll);
+                for (i, line) in log.lines.iter().skip(start).take(n).enumerate() {
+                    let color = match line.chars().next() {
+                        Some('+') => GREEN,
+                        Some('-') => RED,
+                        Some('@' | '$') => CYAN,
+                        _ => TEXT,
+                    };
+                    s.text(left + 1, y + i, w - left - 1, color, BG, line)
+                }
+            }
+        }
+    }
+    pub fn mouse(&mut self, x: usize, y: usize, button: u16) -> io::Result<()> {
+        let (w, h) = self.size;
+        if w < 48 || h < 12 || x >= w || y >= h {
+            return Ok(());
+        }
+        let (side, bottom) = self.layout();
+        if button == 0
+            && let Some(d) = self.divider_at(x, y)
+        {
+            self.prefix.clear();
+            self.begin_resize(Some(d));
+            return Ok(());
+        }
+        if self.view != View::File && y >= 2 && y < bottom && matches!(button, 0 | 64 | 65) {
+            self.focus = Focus::Editor;
+            self.prefix.clear();
+            return self.review_key(Key::Mouse(x, y, button));
+        }
+        if button == 64 || button == 65 {
+            let delta = if button == 64 { -3 } else { 3 };
+            if self.panel == Some(Panel::Git)
+                && y > bottom
+                && y < h - 2
+                && x < self.dimension(Divider::Files)
+            {
+                self.git.changes.step(delta);
+            } else if y >= bottom {
+                self.scroll(-delta)
+            } else if x < side {
+                self.tree.index = self
+                    .tree
+                    .index
+                    .saturating_add_signed(delta)
+                    .min(self.tree.rows.len().saturating_sub(1))
+            } else if let Some(b) = self.tabs.get_mut(self.tab) {
+                b.shift(delta)
+            }
+            return Ok(());
+        }
+        let definition =
+            button == 16 && self.view == View::File && (2..bottom).contains(&y) && x >= side + 8;
+        if button != 0 && !definition {
+            return Ok(());
+        }
+        self.prefix.clear();
+        if y == 0 && x < BUTTON_WIDTH {
+            self.open_menu();
+            return Ok(());
+        }
+        if y == 0 && w >= 80 && (w - 61..w - 39).contains(&x) {
+            self.choose_venv();
+            return Ok(());
+        }
+        if y == 0 && x >= w - 20 {
+            return self.toggle_git_preview();
+        }
+        self.insert = false;
+        if y == 0 {
+            if x >= w - 30 {
+                self.launch(true)?
+            } else if x >= w - 39 {
+                if self.job.is_some() {
+                    self.stop()?
+                } else {
+                    self.launch(false)?
+                }
+            }
+        } else if y >= h - 2 {
+            return Ok(());
+        } else if y == bottom {
+            if x >= w - 4 {
+                self.close_panel()
+            } else if self.panel == Some(Panel::Git) && (30..42).contains(&x) {
+                self.git_action(git::Action::History(0))?
+            } else if self.panel == Some(Panel::Git) && w >= 60 && (42..52).contains(&x) {
+                self.open_help()
+            } else if let Some(&p) =
+                [Panel::Output, Panel::Debug, Panel::Git, Panel::Help].get(x / 10)
+            {
+                if p == Panel::Git {
+                    self.git_action(git::Action::Status)?
+                } else if p == Panel::Help {
+                    self.open_help()
+                } else {
+                    self.panel(p, true)
+                }
+            }
+        } else if y > bottom {
+            self.focus = Focus::Panel;
+            if self.panel == Some(Panel::Help) && y == bottom + 1 && x < 20 {
+                self.help_topic(x >= 10);
+            } else if self.panel == Some(Panel::Git) && x < self.dimension(Divider::Files) {
+                let i = self.git.changes.top + y - bottom - 1;
+                if i < self.git.changes.rows.len() {
+                    self.git.changes.index = i;
+                    self.handle(Key::Enter)?
+                }
+            }
+        } else if x < side {
+            self.focus = Focus::Tree;
+            if y == 1 && x == 0 {
+                self.toggle_source(true)?;
+            } else if y == 1 && x >= side - 1 - columns(file_search_button(side)) {
+                self.find_in_explorer();
+            } else if y >= 2 && self.tree.top + y - 2 < self.tree.rows.len() {
+                self.tree.index = self.tree.top + y - 2;
+                if x == 0 && self.tree.rows[self.tree.index].2 {
+                    self.toggle_source(false)?
+                } else if x < 2 && !self.tree.rows[self.tree.index].2 {
+                    self.tree.mark()?
+                } else {
+                    self.handle(Key::Enter)?
+                }
+            }
+        } else if y == 1 {
+            if let Some(&(_, end, i)) = self.tab_areas.iter().find(|&&(a, b, _)| a <= x && x < b) {
+                self.select_view(i);
+                if x + 2 == end {
+                    self.close(false, false)
+                }
+            }
+        } else if let Some(b) = self.tabs.get_mut(self.tab) {
+            self.focus = Focus::Editor;
+            let row = b.top + y - 2;
+            if row < b.lines.len() {
+                b.click(row, b.left + x.saturating_sub(side + 8));
+                if definition {
+                    self.go_definition()?
+                } else if x < side + 8 {
+                    self.breakpoint()?
+                } else {
+                    self.drag_line = Some(row)
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl App {
+    fn draw_review(&self, s: &mut Screen, bottom: usize) {
+        let w = s.w;
+        let height = bottom.saturating_sub(3);
+        if self.view == View::History
+            && let Some(h) = &self.git.history
+        {
+            s.line(2, DIM, BAR, "");
+            s.text(0, 2, 9, BLUE, SELECT, " ← Назад");
+            if let Some(files) = &h.files {
+                let c = &h.commits[h.selected];
+                s.text(
+                    10,
+                    2,
+                    w - 10,
+                    CYAN,
+                    BAR,
+                    &format!("{}  {}  {}  {}", &c.id[..8], c.date, c.author, c.subject),
+                );
+                if files.is_empty() {
+                    s.line(3, DIM, BG, "  Файлы не изменялись")
+                }
+                for (i, p) in files.iter().enumerate().skip(h.first(height)).take(height) {
+                    s.line(
+                        3 + i - h.first(height),
+                        TEXT,
+                        if i == h.file { SELECT } else { BG },
+                        &format!("  {} {}", if i == h.file { "▸" } else { " " }, p.display()),
+                    )
+                }
+            } else {
+                s.text(
+                    9,
+                    2,
+                    8,
+                    if h.page > 0 { BLUE } else { DIM },
+                    BAR,
+                    " [ Новее",
+                );
+                s.text(17, 2, 8, if h.more { BLUE } else { DIM }, BAR, " ] Стар.");
+                s.text(
+                    26,
+                    2,
+                    w - 26,
+                    CYAN,
+                    BAR,
+                    &format!("Страница {}  ·  коммиты", h.page + 1),
+                );
+                if h.commits.is_empty() {
+                    s.line(3, DIM, BG, "  Нет коммитов")
+                }
+                for (i, c) in h
+                    .commits
+                    .iter()
+                    .enumerate()
+                    .skip(h.first(height))
+                    .take(height)
+                {
+                    let bg = if i == h.selected { SELECT } else { BG };
+                    let y = 3 + i - h.first(height);
+                    let author = (w / 5).min(24);
+                    s.text(0, y, 11, GOLD, bg, &format!("  {}", &c.id[..8]));
+                    s.text(11, y, 12, DIM, bg, &c.date);
+                    s.text(23, y, author, CYAN, bg, &c.author);
+                    s.text(
+                        23 + author,
+                        y,
+                        w - 23 - author,
+                        TEXT,
+                        bg,
+                        &format!(" {}", c.subject),
+                    )
+                }
+            }
+        } else if let Some(d) = &self.git.diff {
+            s.line(2, TEXT, BAR, "");
+            if d.writable {
+                s.text(
+                    0,
+                    2,
+                    12,
+                    BG,
+                    GREEN,
+                    if d.source.version == Version::Index {
+                        " u Убрать "
+                    } else {
+                        " a Принять "
+                    },
+                );
+                s.text(12, 2, 12, BG, RED, " x Откатить");
+            } else {
+                s.text(0, 2, 24, DIM, BAR, "  Только просмотр")
+            }
+            s.text(24, 2, 6, BLUE, SELECT, " [ ↑ ");
+            s.text(30, 2, 6, BLUE, SELECT, " ] ↓ ");
+            s.text(
+                36,
+                2,
+                w - 36,
+                TEXT,
+                BAR,
+                &format!(
+                    " {}/{}   {}",
+                    usize::from(!d.hunks.is_empty()) + d.current,
+                    d.hunks.len(),
+                    d.note
+                ),
+            );
+            let mid = self.dimension(Divider::Diff);
+            self.draw_divider(s, mid, 3, bottom);
+            if d.rows.is_empty() {
+                s.text(0, 3, mid - 1, DIM, BG, &format!("  {}", d.note));
+                return;
+            }
+            let (left, right) = match &d.source.version {
+                Version::Work => ("Индекс", "Рабочая копия"),
+                Version::Index => ("HEAD", "Индекс"),
+                Version::Commit(_) => ("До коммита", "После коммита"),
+            };
+            for (i, row) in d.rows.iter().enumerate().skip(d.top).take(height) {
+                let y = 3 + i - d.top;
+                let active = d.at(i) == d.current;
+                if row.left.is_none() && row.right.is_none() {
+                    let bg = if active { SELECT } else { BAR };
+                    s.text(
+                        0,
+                        y,
+                        mid - 1,
+                        BLUE,
+                        bg,
+                        &format!(
+                            " {} {}  ·  {}",
+                            if active { "▸" } else { " " },
+                            d.at(i) + 1,
+                            left
+                        ),
+                    );
+                    s.text(mid, y, w - mid, BLUE, bg, &format!("  {right}"));
+                    continue;
+                }
+                for (x, n, cell, fg, tint) in [
+                    (0, mid - 1, &row.left, RED, 52),
+                    (mid, w - mid, &row.right, GREEN, 22),
+                ] {
+                    let bg = if !row.changed {
+                        BG
+                    } else if cell.is_none() {
+                        BAR
+                    } else {
+                        tint
+                    };
+                    if let Some((line, text)) = cell {
+                        s.text(
+                            x,
+                            y,
+                            7,
+                            if active && row.changed { fg } else { DIM },
+                            bg,
+                            &format!("{line:>6} "),
+                        );
+                        let start = editor::byte(text, d.horizontal);
+                        s.text(
+                            x + 7,
+                            y,
+                            n - 7,
+                            if row.changed { fg } else { TEXT },
+                            bg,
+                            &text[start..],
+                        );
+                    } else {
+                        s.text(x, y, n, DIM, bg, "")
+                    }
+                }
+                s.text(mid - 1, y, 1, if active { BLUE } else { DIM }, BAR, "│");
+            }
+        }
+    }
+}

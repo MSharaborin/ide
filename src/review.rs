@@ -1,0 +1,356 @@
+use super::*;
+use diff::{Source, Version};
+use git::Action;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum View {
+    File,
+    Diff,
+    History,
+}
+
+pub struct Commit {
+    pub id: String,
+    pub date: String,
+    pub author: String,
+    pub subject: String,
+}
+
+pub struct History {
+    pub commits: Vec<Commit>,
+    pub page: usize,
+    pub more: bool,
+    pub selected: usize,
+    pub files: Option<Vec<PathBuf>>,
+    pub file: usize,
+}
+impl History {
+    pub fn parse(raw: &[u8], page: usize) -> Self {
+        let mut fields = raw
+            .split(|&b| b == 0)
+            .map(|s| String::from_utf8_lossy(s).into_owned());
+        let mut commits = vec![];
+        while let (Some(id), Some(date), Some(author), Some(subject)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        {
+            if id.len() >= 8 && id.bytes().all(|c| c.is_ascii_hexdigit()) {
+                commits.push(Commit {
+                    id,
+                    date,
+                    author,
+                    subject,
+                });
+            }
+        }
+        let more = commits.len() > 100;
+        commits.truncate(100);
+        Self {
+            commits,
+            page,
+            more,
+            selected: 0,
+            file: 0,
+            files: None,
+        }
+    }
+    pub fn cursor(&self) -> usize {
+        if self.files.is_some() {
+            self.file
+        } else {
+            self.selected
+        }
+    }
+    pub fn set(&mut self, n: usize) {
+        if let Some(paths) = &self.files {
+            self.file = n.min(paths.len().saturating_sub(1))
+        } else {
+            self.selected = n.min(self.commits.len().saturating_sub(1))
+        }
+    }
+    pub fn first(&self, height: usize) -> usize {
+        self.cursor().saturating_sub(height.saturating_sub(1))
+    }
+}
+
+impl App {
+    pub fn tab_labels(&self, full: bool) -> Vec<String> {
+        let name = |path: &Path| {
+            if full {
+                path.strip_prefix(&self.tree.root)
+                    .unwrap_or(path)
+                    .display()
+                    .to_string()
+            } else {
+                path.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            }
+        };
+        let mut labels: Vec<_> = self
+            .tabs
+            .iter()
+            .map(|b| format!("{}{}", if b.dirty() { "● " } else { "" }, name(&b.path)))
+            .collect();
+        if self.git.history.is_some() {
+            labels.push(
+                if full {
+                    "История Git"
+                } else {
+                    "История"
+                }
+                .into(),
+            );
+        }
+        if let Some(d) = &self.git.diff {
+            labels.push(format!("Diff · {}", name(&d.source.path)));
+        }
+        labels
+    }
+
+    pub fn find_tab(&mut self) {
+        let items = self.tab_labels(true);
+        if items.is_empty() {
+            self.message = "Нет открытых вкладок".into();
+            return;
+        }
+        self.prefix.clear();
+        self.completion = None;
+        self.ask(
+            Ask::Tabs {
+                was_insert: self.insert,
+            },
+            "Вкладки",
+            items,
+        );
+        self.prompt.as_mut().unwrap().index = self.view_index();
+    }
+
+    pub fn view_index(&self) -> usize {
+        match self.view {
+            View::File => self.tab,
+            View::History => self.tabs.len(),
+            View::Diff => self.tabs.len() + usize::from(self.git.history.is_some()),
+        }
+    }
+    pub fn select_view(&mut self, i: usize) {
+        self.view = if i < self.tabs.len() {
+            self.tab = i;
+            View::File
+        } else if i == self.tabs.len() && self.git.history.is_some() {
+            View::History
+        } else if self.git.diff.is_some() {
+            View::Diff
+        } else {
+            View::File
+        };
+        self.editor_focus()
+    }
+    pub fn cycle_view(&mut self, back: bool) {
+        let n = self.tabs.len()
+            + usize::from(self.git.history.is_some())
+            + usize::from(self.git.diff.is_some());
+        if n > 0 {
+            self.select_view((self.view_index() + if back { n - 1 } else { 1 }) % n)
+        }
+    }
+    pub fn show_review(&mut self, view: View) {
+        self.view = view;
+        self.panel = None;
+        self.prefix.clear();
+        self.editor_focus();
+    }
+    pub fn close_review(&mut self) {
+        let mut return_to_history = false;
+        if self.view == View::Diff {
+            if let Some(d) = self.git.diff.take() {
+                return_to_history = matches!(d.source.version, Version::Commit(_))
+            }
+        } else {
+            self.git.history = None;
+        }
+        self.view = View::File;
+        if return_to_history && self.git.history.is_some() {
+            self.show_review(View::History)
+        } else {
+            self.editor_focus();
+            self.panel(Panel::Git, true)
+        }
+    }
+    pub fn apply_hunk(&mut self, discard: bool) -> io::Result<()> {
+        if self.git.job.is_some() {
+            return Err(io::Error::other("Git занят"));
+        }
+        let Some(d) = &self.git.diff else {
+            return Ok(());
+        };
+        let path = self.git.root.join(&d.source.path);
+        if self.tabs.iter().any(|b| b.path == path && b.dirty()) {
+            return Err(io::Error::other(
+                "Сохраните файл и обновите diff клавишей r",
+            ));
+        }
+        d.apply(&self.git.root, discard)?;
+        if discard {
+            self.reload()?;
+        }
+        self.refresh_diff()?;
+        Ok(())
+    }
+    fn refresh_diff(&mut self) -> io::Result<()> {
+        self.git.start(Action::Status)?;
+        self.git.refresh_diff = true;
+        Ok(())
+    }
+    fn diff_key(&mut self, key: Key, height: usize) -> io::Result<()> {
+        use Key::*;
+        let Some(d) = self.git.diff.as_mut() else {
+            return Ok(());
+        };
+        if let Mouse(_, y, 0) = key
+            && y >= 3
+        {
+            let row = d.top + y - 3;
+            if row < d.rows.len() {
+                d.current = d.at(row)
+            }
+            return Ok(());
+        }
+        let key = match key {
+            Mouse(x, 2, 0) if x < 12 => Ch('s'),
+            Mouse(x, 2, 0) if x < 24 => Ch('x'),
+            Mouse(x, 2, 0) if x < 30 => Ch('['),
+            Mouse(x, 2, 0) if x < 36 => Ch(']'),
+            other => other,
+        };
+        match key {
+            Ch('a' | 's' | 'u') if d.writable => {
+                if key == Ch('u') && d.source.version != Version::Index
+                    || key == Ch('a') && d.source.version == Version::Index
+                {
+                    return Ok(());
+                }
+                self.apply_hunk(false)?
+            }
+            Ch('x') | Delete if d.writable => {
+                if self.git.job.is_some() {
+                    return Err(io::Error::other("Git занят"));
+                }
+                let label = if d.added {
+                    "Удалить добавленный файл с диска? [y/N]".into()
+                } else if d.source.version == Version::Index {
+                    format!(
+                        "Откатить фрагмент {} в индексе и файле? [y/N]",
+                        d.current + 1
+                    )
+                } else {
+                    format!("Откатить фрагмент {} на диске? [y/N]", d.current + 1)
+                };
+                self.ask(Ask::Discard, &label, vec![])
+            }
+            Ch('r') => self.refresh_diff()?,
+            Ch('[' | 'p') => d.select(d.current.saturating_sub(1)),
+            Ch(']' | 'n') => d.select(d.current + 1),
+            Right | Ch('l') => d.horizontal += 8,
+            Left | Ch('h') => d.horizontal = d.horizontal.saturating_sub(8),
+            _ => {
+                let delta = match key {
+                    Up | Ch('k') => -1,
+                    Down | Ch('j') => 1,
+                    Mouse(_, _, 64) => -3,
+                    Mouse(_, _, 65) => 3,
+                    PgUp => -(height as isize),
+                    PgDn => height as isize,
+                    _ => return Ok(()),
+                };
+                d.top = d
+                    .top
+                    .saturating_add_signed(delta)
+                    .min(d.rows.len().saturating_sub(1));
+                d.current = d.at(d.top)
+            }
+        }
+        Ok(())
+    }
+    fn history_key(&mut self, key: Key, height: usize) -> io::Result<()> {
+        use Key::*;
+        if self
+            .git
+            .job
+            .as_ref()
+            .is_some_and(|job| matches!(job.kind, runner::Kind::Files))
+        {
+            return Ok(());
+        }
+        let Some(h) = self.git.history.as_mut() else {
+            return Ok(());
+        };
+        let key = match key {
+            Mouse(_, y, 0) if y >= 3 => {
+                let idx = h.first(height) + y - 3;
+                h.set(idx);
+                if h.cursor() != idx {
+                    return Ok(());
+                }
+                Enter
+            }
+            Mouse(x, 2, 0) if x < 9 => Back,
+            Mouse(x, 2, 0) if x < 17 => Ch('['),
+            Mouse(x, 2, 0) if x < 25 => Ch(']'),
+            other => other,
+        };
+        match key {
+            Back | Left | Esc if h.files.is_some() => h.files = None,
+            Back | Esc => self.close_review(),
+            Ch('r') => self.git.start(Action::History(0))?,
+            Ch(']') if h.more && h.files.is_none() => {
+                let page = h.page + 1;
+                self.git.start(Action::History(page))?
+            }
+            Ch('[') if h.page > 0 && h.files.is_none() => {
+                let page = h.page - 1;
+                self.git.start(Action::History(page))?
+            }
+            Enter | Right => {
+                let Some(commit) = h.commits.get(h.selected) else {
+                    return Ok(());
+                };
+                let id = commit.id.clone();
+                if let Some(files) = &h.files {
+                    if let Some(path) = files.get(h.file).cloned() {
+                        self.git.start(Action::Inspect(Source {
+                            path,
+                            version: Version::Commit(id),
+                            untracked: false,
+                        }))?
+                    }
+                } else {
+                    self.git.start(Action::Files(id))?
+                }
+            }
+            _ => {
+                let delta = match key {
+                    Up | Ch('k') => -1,
+                    Down | Ch('j') => 1,
+                    Mouse(_, _, 64) => -3,
+                    Mouse(_, _, 65) => 3,
+                    PgUp => -(height as isize),
+                    PgDn => height as isize,
+                    _ => return Ok(()),
+                };
+                h.set(h.cursor().saturating_add_signed(delta))
+            }
+        }
+        Ok(())
+    }
+    pub fn review_key(&mut self, key: Key) -> io::Result<()> {
+        let height = self.layout().1.saturating_sub(3);
+        match (self.view, key) {
+            (_, Key::Ch('q')) | (View::Diff, Key::Esc | Key::Back) => self.close_review(),
+            (View::History, key) => self.history_key(key, height)?,
+            (View::Diff, key) => self.diff_key(key, height)?,
+            _ => (),
+        }
+        Ok(())
+    }
+}

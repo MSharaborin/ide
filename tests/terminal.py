@@ -1,0 +1,1017 @@
+"""Run with python3 tests/terminal.py after cargo build --release."""
+import fcntl
+import json
+import os
+import pty
+import re
+import resource
+import select
+import signal
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+from pathlib import Path
+
+BIN = Path(__file__).resolve().parents[1] / 'target/release/ide'
+ESC = re.compile(rb'\x1b\[[?0-9;]*[a-zA-Z]')
+
+
+class Session:
+    def __init__(self, path, controlling=False):
+        self.controlling = controlling
+        self.master, self.slave = pty.openpty()
+        termios.tcsetwinsize(self.slave, (36, 124))
+        self.attrs = termios.tcgetattr(self.slave)
+        env = dict(os.environ, XDG_CONFIG_HOME=str(path.parent / '.config'))
+        options = {}
+        if controlling:
+            def attach_terminal():
+                os.setsid()
+                fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+                signal.signal(signal.SIGTTIN, signal.SIG_DFL)
+                signal.signal(signal.SIGTTOU, signal.SIG_DFL)
+
+            env['IDE_TEST_TTY'] = str(self.slave)
+            options = dict(preexec_fn=attach_terminal, pass_fds=(self.slave,))
+        self.proc = subprocess.Popen([BIN, path], stdin=self.slave, stdout=self.slave,
+                                     stderr=self.slave, env=env, **options)
+        self.screen = b''
+        self.starts = 0
+        self.wait('PROJECT')
+
+    def read(self, delay):
+        if select.select([self.master], [], [], delay)[0]:
+            data = os.read(self.master, 65536)
+            self.starts += data.count(b'\x1b[?1049h')
+            self.screen = (self.screen + data).split(b'\x1b[2J')[-1]
+        return ESC.sub(b'',self.screen).decode(errors='replace')
+
+    def wait(self, pattern, seconds=5):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            output = self.read(.05)
+            if pattern in output:
+                return
+        raise AssertionError(f'No {pattern!r} in {re.sub(" +"," ",output)}')
+
+    def send(self, keys, delay=.15):
+        os.write(self.master, keys.encode())
+        end = time.monotonic()+delay
+        while time.monotonic() < end:
+            self.read(.02)
+
+    def close(self, sig=False, keys=':qa!\r'):
+        if sig:
+            self.proc.send_signal(signal.SIGTERM)
+        else:
+            self.send(keys)
+        try:
+            self.proc.wait(timeout=3)
+            assert self.proc.returncode == 0
+            if self.controlling:
+                # macOS revokes the slave when its session leader exits.
+                return
+            actual = termios.tcgetattr(self.slave)
+            # macOS sets the transient PENDIN flag when restoring canonical input.
+            actual[3] &= ~termios.PENDIN
+            assert self.attrs == actual
+            if sig:
+                rss = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+                print('Peak RSS', rss, 'bytes')
+                assert 0 < rss < 150_000_000
+        finally:
+            if self.proc.poll() is None:
+                self.proc.kill()
+            os.close(self.master)
+            os.close(self.slave)
+
+
+def test(root, what):
+    settings = root.parent / '.config/ide/settings.json'
+    # Measure the standalone editor and exercise the built-in analysis in isolation.
+    if what in ('memory', 'code-tools'):
+        settings.parent.mkdir(parents=True)
+        settings.write_text(json.dumps({'lsp': {'enabled': False}, 'ruff': {'on_save': False}}))
+    if what == 'settings':
+        settings.parent.mkdir(parents=True)
+        settings.with_name('config.toml').write_text('tab_size = 2\n')
+    def drag(x, y, to_x, to_y):
+        return f'\x1b[<0;{x};{y}M\x1b[<32;{to_x};{to_y}M\x1b[<0;{to_x};{to_y}m'
+    (root/'src').mkdir(exist_ok=True)
+    (root/'Cargo.toml').write_text('[package]\nname="sample"\nversion="0.1.0"\nedition="2024"\n')
+    (root/'src/main.rs').write_text('fn main(){\n let number = 42;\n let result = number+1;\n println!("result {}", result);\n}\n')
+    (root/'demo.py').write_text('number = 42\nresult = number+1\nprint("result", result)\n')
+    if what in ('python-project', 'definition'):
+        env = root.parent / 'test-env'
+        subprocess.run([sys.executable, '-m', 'venv', '--without-pip', env], check=True)
+        package = next((env / 'lib').glob('python*/site-packages')) / 'my_external.py'
+        package.write_text('def extra():\n    return 17\n')
+        (root/'src/my_module.py').write_text('def answer():\n    return 25\n')
+        (root/'demo.py').write_text('from my_module import answer\n'
+                                    'from my_external import extra\n'
+                                    'total = answer() + extra()\n'
+                                    'print("computed", total)\n'
+                                    'import os, sys\n'
+                                    'assert os.path.samefile(sys.prefix, os.environ["VIRTUAL_ENV"])\n')
+        (root/'src/main.rs').write_text('mod actions;\nfn main(){ actions::hello(); }\n')
+        (root/'src/actions.rs').write_text('pub fn hello() {}\n')
+    if what == 'git-preview':
+        subprocess.run(['git', 'init', '-q', root], check=True)
+    if what in ('git-review', 'git-tree'):
+        def git(*args):
+            subprocess.run(['git', '-c', 'user.name=Test', '-c', 'user.email=test@example.com',
+                            '-c', 'commit.gpgSign=false', '-c', 'core.hooksPath=/dev/null', *args],
+                           cwd=root, check=True)
+        git('init', '-q', '-b', 'main')
+        git('add', '.')
+        git('commit', '-qm', 'baseline')
+        demo = root / 'demo.py'
+        original = demo.read_text()
+        demo.write_text(original.replace('42', '77'))
+        if what == 'git-tree':
+            git('add', 'demo.py')
+            demo.write_text(original.replace('42', '88'))
+            new = root/'src/new'
+            new.mkdir()
+            for i in range(35):
+                (new/f'item-{i:02}.txt').write_text(f'content-{i}\n')
+    if what == 'project-search':
+        history = root.parent / '.config/ide/projects.json'
+        history.parent.mkdir(parents=True)
+        paths = []
+        for i in range(32):
+            folder = root.parent / 'Архив' / f'work-{i:02}'
+            folder.mkdir(parents=True)
+            (folder / f'file-{i}.py').write_text('pass')
+            paths.append(str(folder.resolve()))
+        history.write_text(json.dumps(paths))
+    if what == 'python-steps':
+        (root/'demo.py').write_text('v = 1\nv += 1\nv += 1\nv += 1\n'
+                                    'def show(value):\n    print(value)\nshow(v)\nv += 1\n')
+    if what in ('python-tty', 'python-steps'):
+        # Reproduce debugpy's foreground handoff even if /dev/tty is sandboxed.
+        adapter = root.parent / 'test-adapter'
+        backend = Path(__file__).resolve().parents[1] / 'src/bdb_adapter.py'
+        adapter.write_text(f'''#!{sys.executable}
+import os, signal, sys
+signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+tty = int(os.environ['IDE_TEST_TTY'])
+os.ttyname(tty)
+try:
+    os.tcsetpgrp(tty, os.getpgrp())
+except OSError:
+    pass
+with open('.adapter-session', 'w') as marker:
+    marker.write(str(os.getsid(0)))
+os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
+''')
+        adapter.chmod(0o755)
+        settings.parent.mkdir(parents=True)
+        settings.write_text(json.dumps({'lsp': {'enabled': False},
+                                        'tools': {'debugpy_adapter': str(adapter)}}))
+    s = Session(root, controlling=what in ('python-tty', 'python-steps'))
+    try:
+        if what == 'python-steps':
+            f5, f8, f9, f10 = '\x1b[15~', '\x1b[19~', '\x1b[20~', '\x1b[21~'
+            stop, previous, back = '\x1b[15;2~', '\x1b[19;2~', '\x1b[21;2:1~'
+            s.send(' ffdemo.py\r')
+            s.send('j' + f9 + 'jj' + f9 + '[b')
+            s.wait('2:1')
+            s.send(']b')
+            s.wait('4:1')
+            s.send(f5)
+            s.wait('demo.py:2')
+            s.send(back)
+            s.wait('Нет более ранних остановок')
+            s.send(f10)
+            s.wait('v = 2')
+            s.send(f8)
+            s.wait('v = 3')
+            s.send(back)
+            s.wait('ИСТОРИЯ · LOCALS')
+            s.wait('v = 2')
+            s.send(previous)
+            s.wait('demo.py:2')
+            s.send(f10)
+            s.wait('demo.py:3')
+            s.send(f8)
+            s.wait('demo.py:4')
+            assert 'ИСТОРИЯ · LOCALS' not in s.read(.01)
+            s.send(' dC')
+            s.wait('demo.py:2')
+            s.send(' dl')
+            s.wait('v = 3')
+            s.send(f5)
+            s.wait('exit code 0')
+            s.send(f5)
+            s.wait('demo.py:2')
+            s.send(stop)
+            s.wait('Process finished')
+            s.send(f9 + 'jj' + f9 + 'jjj' + f9 + f5)
+            s.wait('demo.py:7')
+            s.send('\x1b[23~')
+            s.wait('demo.py:6')
+            s.wait('value = 4')
+            s.send('\x1b[23;2~')
+            s.wait('demo.py:8')
+            s.send(' dp')
+            s.wait('value = 4')
+            s.send(' ds')
+            s.wait('Process finished')
+            assert os.tcgetpgrp(s.master) == s.proc.pid
+        elif what == 'python-tty':
+            assert os.tcgetpgrp(s.master) == s.proc.pid
+            s.send(' ffdemo.py\r')
+            s.send('j db\x1b[<0;99;1M\x1b[<0;99;1m')
+            s.wait('LOCALS')
+            s.wait('demo.py:2')
+            assert os.tcgetpgrp(s.master) == s.proc.pid
+            assert int((root / '.adapter-session').read_text()) != s.proc.pid
+            s.send(' dc')
+            s.wait('exit code 0')
+            s.send(' dd')
+            s.wait('demo.py:2')
+            s.send('\x1b[<0;89;1M\x1b[<0;89;1m')
+            s.wait('Process finished')
+            assert os.tcgetpgrp(s.master) == s.proc.pid
+            assert not termios.tcgetattr(s.slave)[3] & (termios.ICANON | termios.ECHO)
+            s.send('0i#edit\x1b')
+            s.wait('#edit')
+        elif what in ('python-project', 'definition'):
+            s.send(' ps')
+            s.wait('Source Root добавлен')
+            s.send(' pr')
+            s.wait('◆ PROJECT')
+            s.send(' pr')
+            s.wait('Source Root снят')
+            s.send(' pv../test-env\r')
+            s.wait('Py ▾ test-env')
+            config = json.loads(settings.read_text())['projects'][str(root.resolve())]
+            assert config == {'source_roots': ['src'], 'venv': str(env.resolve())}
+            s.close()
+            s = Session(root)
+            s.wait('Py ▾ test-env')
+            s.send(' ffdemo.py\r')
+            if what == 'definition':
+                s.send('jj' + 'l'*8 + 'gd')
+                s.wait('Определение · Ctrl+O назад', 26)
+                s.wait('def answer():')
+                s.send('\x0f')
+                s.wait('3:9')
+                s.send('\x1b[<16;59;5M')
+                s.wait('Определение · Ctrl+O назад', 26)
+                s.wait('def extra():')
+                s.send(' ffmain.rs\rj' + 'l'*21 + 'gd')
+                s.wait('Определение · Ctrl+O назад', 26)
+                s.wait('pub fn hello()')
+            else:
+                s.send(' rr')
+                s.wait('exit code 0', 10)
+                s.wait('computed 42')
+                s.send('\x1b')
+                s.send('jjj db dd')
+                s.wait('LOCALS', 15)
+                s.wait('total = 42')
+                s.send(' dc')
+                s.wait('exit code 0', 10)
+                other = root.parent / 'another'
+                other.mkdir()
+                s.send(' o\r../another\r')
+                s.wait('Py ▾ авто')
+                s.send(' o\r../project\r')
+                s.wait('Py ▾ test-env')
+                s.send(':venv auto\r')
+                s.wait('Py ▾ авто')
+                s.send(' ekkS')
+                s.wait('Source Root снят')
+                config = json.loads(settings.read_text())['projects'][str(root.resolve())]
+                assert config == {'source_roots': [], 'venv': None}
+        elif what == 'text-search':
+            (root/'src/кириллица.py').write_text('# тест\n# я Строка.1 строка.1\n')
+            (root/'target').mkdir()
+            (root/'target/generated.py').write_text('строка.1')
+            (root/'binary.dat').write_bytes(b'\x00' + 'строка.1'.encode())
+            s.send(' fgстрока.1')
+            s.wait('Проект [2]')
+            s.wait('src/кириллица.py:2:5')
+            s.wait('src/кириллица.py:2:14')
+            s.send('\x1b[B\r')
+            s.wait('2:14')
+            s.send('N')
+            s.wait('2:5')
+            s.send('n')
+            s.wait('2:14')
+            s.send('gg0i# черновик\x1b\x06черновик')
+            s.wait('Файл [1]')
+            s.send('\t')
+            s.wait('Проект [1]')
+            s.send('\x1b[<0;7;25M')
+            s.wait('1:3')
+            s.send(' fgprintln!\r')
+            s.wait('main.rs ×')
+            s.wait('4:2')
+            s.send('/absent')
+            s.wait('Ничего не найдено')
+            s.send('\x1b')
+            assert 'черновик' not in (root/'src/кириллица.py').read_text()
+        elif what == 'explorer-search':
+            for name in ['src/один', 'src/два', 'target']:
+                folder = root/name
+                folder.mkdir()
+                (folder/'пример.py').write_text(f'# {name}\n')
+            s.wait('/ Поиск')
+            s.send('/ПРИМЕР')
+            s.wait('Поиск файла  2/5')
+            s.wait('src/один/пример.py')
+            s.wait('src/два/пример.py')
+            s.send('\x1b[B\x1b[C')
+            s.wait('▾ один')
+            s.wait('FILES')
+            assert 'пример.py ×' not in s.read(.02)
+            s.send('\r')
+            s.wait('# src/один')
+            s.send('E\x06missing\r')
+            s.wait('Ничего не найдено')
+            s.send('\x15ДВА/Пр')
+            s.wait('Поиск файла  1/5')
+            s.send('\x1b')
+            s.wait('▾ один')
+            assert '▾ два' not in s.read(.02)
+            s.send('\x1b[<0;26;2M')
+            s.wait('Поиск файла  5/5')
+            s.send('два/\x1b[<0;5;4M')
+            s.wait('# src/два')
+            s.wait('▾ два')
+            s.send('\x06два')
+            s.wait('Файл [1]')
+            s.send('\x1b')
+        elif what == 'file-copy':
+            s.send('\x1b[<0;1;5M')
+            s.wait('PROJECT  ✓ 1')
+            s.send('kv')
+            s.wait('PROJECT  ✓ 2')
+            s.send('\x03k\x16')
+            s.wait('Скопировано файлов: 2')
+            for name in ['demo.py','Cargo.toml']:
+                assert (root/'src'/name).read_bytes() == (root/name).read_bytes()
+            s.send('P')
+            s.wait('demo copy.py')
+            s.send('P')
+            s.wait('demo copy 2.py')
+            assert (root/'demo copy 2.py').read_bytes() == (root/'demo.py').read_bytes()
+        elif what == 'project-search':
+            s.send(' o')
+            s.wait('Поиск проектов')
+            s.send('Work-27')
+            s.wait('1/33')
+            s.wait('work-27')
+            s.send('\x1b')
+            s.send(' o\x1b[B\r')
+            s.wait('33/33')
+            s.send('\x1b[B'*15)
+            s.wait('work-15')
+            s.send('АРХИВ/Work-3')
+            s.wait('2/33')
+            s.wait('work-30')
+            s.wait('work-31')
+            assert 'work-15' not in s.read(.02)
+            s.send('x\r')
+            s.wait('Ничего не найдено')
+            s.send('\x7f')
+            s.wait('2/33')
+            s.send('\x15')
+            s.wait('33/33')
+            s.send('\x1b[200~WORK-3\x1b[201~\x1b[B\r')
+            s.wait('file-31.py')
+            s.send(' o\x1b[B\rwork-09')
+            s.wait('1/33')
+            s.send('\x1b[<0;4;3M')
+            s.wait('file-9.py')
+            saved = json.loads(history.read_text())
+            assert len(saved) == 33 and saved[:2] == [paths[9], paths[31]]
+        elif what == 'projects':
+            click = lambda row: f'\x1b[<0;4;{row}M\x1b[<0;4;{row}m'
+            other = root / 'другой проект'
+            other.mkdir()
+            (other / 'local.py').write_text('pass')
+            history = root.parent / '.config/ide/projects.json'
+            s.send(' o\rДРУГ')
+            s.wait('Поиск / путь')
+            s.wait('▸ другой проект')
+            assert '▸ src' not in s.read(.02).split('Поиск / путь')[-1]
+            s.send('\x1b')
+            s.send(click(1))
+            s.wait('Open project')
+            s.wait('Projects')
+            s.send(click(2))
+            s.wait('Открыть эту папку')
+            s.send(click(5))  # src
+            s.wait('(src)')
+            s.send(click(3))
+            s.wait('main.rs')
+            s.send(' ffmain.rs\ri// edit\x1b')
+            s.send(' o\r../другой проект\r')
+            s.wait('Сохранить правки')
+            s.send('n')
+            s.wait('// edit')
+            assert (root / 'src/main.rs').read_text().startswith('fn main')
+            s.send(f' o\r\x1b[200~{other}\x1b[201~\ry')
+            s.wait('local.py')
+            assert (root / 'src/main.rs').read_text().startswith('// edit')
+            assert json.loads(history.read_text()) == [
+                str(other.resolve()), str((root/'src').resolve()), str(root.resolve())]
+            s.close()
+            s = Session(root)
+            s.send(click(1)+click(3))
+            s.wait(str(other.resolve()))
+            s.send(click(4))
+            s.wait('local.py')
+            assert json.loads(history.read_text()) == [
+                str(other.resolve()), str(root.resolve()), str((root/'src').resolve())]
+            s.send(' o\rnonexistent\r')
+            s.wait('nonexistent')
+            s.wait('local.py')
+            s.send(' o\x1b[B\r\r')
+            s.wait('demo.py')
+        elif what == 'sessions':
+            demo = root/'demo.py'
+            rust = root/'src/main.rs'
+            s.send(' ffdemo.py\rjll db ffmain.rs\rjjlllgt')
+            s.wait('2:3')
+            s.send(':restart\r')
+            s.wait('2:3')
+            assert s.starts == 2
+            s.wait('●    2')
+            assert s.read(.01).index('demo.py ×') < s.read(.01).index('main.rs ×')
+            s.send('gt')
+            s.wait('3:4')
+            s.send('ggi// draft\x1b')
+            s.send('gtggi# draft\x1b')
+            s.send(':restart\r')
+            s.wait('Сохранить все правки')
+            s.send('n')
+            assert s.starts == 2 and not demo.read_text().startswith('# draft')
+            s.send(':restart\ry')
+            s.wait('demo.py ×')
+            assert s.starts == 3 and demo.read_text().startswith('# draft')
+            assert rust.read_text().startswith('// draft')
+            other = root.parent/'another'
+            other.mkdir()
+            (other/'local.py').write_text('pass')
+            s.send(' o\r../another\r')
+            s.wait('local.py')
+            assert 'demo.py ×' not in s.read(.02)
+            s.send(' fflocal.py\rll o\r../project\r')
+            s.wait('demo.py ×')
+            s.wait('main.rs ×')
+            s.send(' o\r../another\r')
+            s.wait('local.py ×')
+            s.wait('1:3')
+            s.send(':restart\r')
+            s.wait('local.py ×')
+            assert s.starts == 4
+            s.send(' o\r../project\r')
+            s.wait('demo.py ×')
+            s.send('A saved\x1b')
+            s.close(keys=':qa\rs')
+            assert demo.read_text().splitlines()[0].endswith(' saved')
+            s = Session(root)
+            s.wait('demo.py ×')
+            s.wait('main.rs ×')
+            s.send('gt q')
+            s.close()
+            s = Session(root)
+            s.wait('demo.py ×')
+            assert 'main.rs ×' not in s.read(.02)
+            s.send('i# draft\x1b')
+            demo.write_text('external change\n')
+            s.send(':restart\ry')
+            s.wait('Файл изменён извне')
+            assert s.starts == 1 and demo.read_text() == 'external change\n'
+            s.close()
+            demo.unlink()
+            s = Session(root)
+            s.wait('FILES')
+            assert 'demo.py ×' not in s.read(.02)
+        elif what == 'settings':
+            assert json.loads(settings.read_text())['tab_size'] == 2
+            s.send(' ffdemo.py\ri\t#\x1b:w\r')
+            assert (root/'demo.py').read_text().startswith('  #')
+            s.send(':settings\r/tab_size\r')
+            s.wait('"tab_size": 2')
+            s.send('ggi!\x1b:w\r')
+            s.wait('settings.json ·')
+            assert json.loads(settings.read_text())['tab_size'] == 2
+            s.send('u/tab_size\r$hhxi6\x1b:w\r')
+            assert json.loads(settings.read_text())['tab_size'] == 6
+            s.send(' qi\t#\x1b:w\r')
+            assert (root/'demo.py').read_text().startswith('  #      #')
+            s.send(' ,i!\x1b')
+            s.send(' z\x1b[C\r')
+            s.wait('Сначала сохраните правки в settings.json')
+            assert json.loads(settings.read_text())['layout']['sidebar_width'] is None
+            s.send(' qy')
+            settings.write_text('{"tab_size": 3, "custom": true, "layout": {"sidebar_width": 40}}')
+            s.send(':reload\r z')
+            s.wait('Дерево 40')
+            s.send('\x1b[C\r')
+            s.wait('Размеры сохранены')
+            assert json.loads(settings.read_text()) == {
+                'tab_size': 3, 'custom': True, 'layout': {'sidebar_width': 41}}
+            settings.write_text('{invalid')
+            s.send(' z\x1b[D\r')
+            s.wait('settings.json ·')
+            assert settings.read_text() == '{invalid'
+        elif what == 'resize':
+            s.send(' ffdemo.py\r')
+            s.send(drag(31, 4, 38, 4))
+            s.wait('Размеры сохранены')
+            s.send(' t')
+            s.send(drag(70, 23, 70, 20))
+            data = json.loads(settings.read_text())
+            assert data['layout']['sidebar_width'] == 38
+            assert data['layout']['output_height'] == 15
+            s.send(' z\x1b[D\x1b[B')
+            s.wait('Дерево 37')
+            s.wait('Высота 14')
+            s.send('\x1b')
+            assert json.loads(settings.read_text()) == data
+            s.send(' z\x1b[C\x1b[A\r')
+            s.wait('Размеры сохранены')
+            s.send(' h')
+            s.send(drag(60, 4, 60, 16))
+            assert json.loads(settings.read_text())['layout']['help_height'] == 19
+            s.send('\x1b')
+            s.close()
+            s = Session(root)
+            s.send(' t z')
+            s.wait('Дерево 39')
+            s.wait('Высота 16')
+            s.send('\x1b')
+            s.send(' h z')
+            s.wait('Высота 19')
+            s.send('\x1b\x1b')
+            termios.tcsetwinsize(s.slave, (12, 48))
+            s.send(' z')
+            s.wait('Дерево 22')
+            s.wait('Высота 6')
+            s.send('\x1b')
+            termios.tcsetwinsize(s.slave, (36, 124))
+            s.send(' z')
+            s.wait('Дерево 39')
+            s.wait('Высота 16')
+            s.send('\x1b:layout-reset\r')
+            s.wait('Автоматические размеры восстановлены')
+            assert all(v is None for v in json.loads(settings.read_text())['layout'].values())
+        elif what == 'help':
+            s.send(':help\r')
+            s.wait('Первые шаги')
+            s.wait('Space f f')
+            s.send('\x1b[F')
+            s.wait(':layout-reset')
+            s.wait('"sidebar_width": 30')
+            s.wait('"debug_variables_width": 45')
+            s.wait('debugpy_adapter')
+            s.send('\x1b[5~')
+            s.wait('Размеры панелей')
+            s.send('\x1b[5~')
+            s.wait('Go to Definition')
+            s.wait('Space p r')
+            s.send('\x1b[C')
+            s.wait('От правки до отправки коммита')
+            s.wait('Что означают статусы')
+            s.wait('git_files_width')
+            s.send('\x1b[6~')
+            s.wait('История коммитов')
+            s.wait('x · Откатить')
+            s.wait('layout.diff_left_width')
+            s.send('\x1b[<0;4;5M')
+            s.wait('Первые шаги')
+            s.send('\x1b[<0;13;5M')
+            s.wait('От правки до отправки коммита')
+            termios.tcsetwinsize(s.slave, (12, 48))
+            s.wait('Строки 1–5')
+            s.send('\x1b[F')
+            s.wait('списку коммитов')
+            assert re.search(r'Строки \d+–(\d+) из \1\b', s.read(.02))
+            s.send('\x1b[D')
+            s.wait('Первые шаги')
+            s.send('\x1b[F')
+            s.wait('tab_size')
+            s.send('\x1b[H')
+            s.wait('Первые шаги')
+            s.send('\x1b')
+            s.wait('FILES')
+        elif what == 'code-tools':
+            file = root/'demo.py'
+            file.write_text('import os\nclass Demo:\n    def work(self):\n        number = 1\n        return 2\n')
+            s.send(' ffdemo.py\r')
+            s.wait('Нет обращений в файле · импорт os')
+            s.send(']f')
+            s.wait('3:5')
+            s.send('[c')
+            s.wait('2:1')
+            s.send(']fj')
+            s.wait('переменная number')
+            assert re.search(rb'38;5;103;48;5;235mnumber', s.screen)
+            s.send('O# above\x1b')
+            s.send('jo# below\x1b')
+            s.send('kVjJ\x13')
+            s.wait('VISUAL')
+            assert file.read_text().splitlines()[-4:] == [
+                '        # above', '        return 2', '        number = 1', '        # below']
+            s.send('K\x1b')
+            s.send(':s/number/value/f\r')
+            s.wait('Замен в файле · 1')
+            s.send('u\x13')
+            assert 'number = 1' in file.read_text()
+            s.send(':s/number/value/p\r')
+            s.wait('Записать? [y/N] · замен 3 · файлов 2')
+            s.wait('src/main.rs')
+            s.send('y')
+            s.wait('несохранённых вкладок 0')
+            assert 'value = 1' in file.read_text()
+            assert 'let value = 42;' in (root/'src/main.rs').read_text()
+            (root/'models.py').write_text(
+                'from django.db import models\n'
+                'MAX_SIZE = 64\n'
+                'UNUSED_SIZE = 32\n'
+                'class Product(models.Model):\n'
+                '    title = models.CharField(max_length=MAX_SIZE)\n'
+                '    def render(self):\n'
+                '        title = 42\n'
+                '        return self.title\n')
+            s.send(' ffmodels.py\rjj')
+            s.wait('константа UNUSED_SIZE')
+            s.send('jj')
+            s.wait('5:1')
+            assert 'Нет обращений' not in s.read(.02)
+            s.send('jj')
+            s.wait('переменная title')
+        elif what == 'yaml':
+            for name in ['config.yml', 'deploy.yaml']:
+                file = root/name
+                file.write_text('services:\n  - port: 8080 # local\n    name: "api#1"\n')
+                s.send(f' ff{name}\r')
+                s.wait('YAML  UTF-8')
+                for color, token in [(117, 'services'), (117, 'port'), (215, '8080'),
+                                     (103, '# local'), (150, '"api#1"')]:
+                    assert re.search(fr'38;5;{color};48;5;\d+m{token}'.encode(), s.screen)
+                s.send('j\x1f\x13')
+                assert file.read_text().splitlines()[1] == '  # - port: 8080 # local'
+                s.send('gcc\x13')
+                assert file.read_text().splitlines()[1] == '  - port: 8080 # local'
+        elif what == 'words':
+            file = root/'demo.py'
+            file.write_text('первое user_id = value\nsecond_word\n')
+            s.send(' ffdemo.py\rw')
+            s.wait('1:8')
+            s.send('w')
+            s.wait('1:16')
+            s.send('bllviw')
+            s.wait('VISUAL')
+            assert re.search(rb'48;5;24muser_id\x1b', s.screen)
+            s.send('y$p\x13')
+            assert file.read_text().startswith('первое user_id = valueuser_id\n')
+            s.send('u0vw')
+            s.wait('VISUAL')
+            s.wait('1:8')
+            s.send('b')
+            s.wait('VISUAL')
+            s.wait('1:1')
+            s.send('\x1b')
+            s.send('wviwd\x13')
+            assert file.read_text().startswith('первое  = value\n')
+            s.send('u0wwww')
+            s.wait('2:1')
+            s.send('b')
+            s.wait('1:18')
+            file.write_text('life()\nnext\n')
+            s.send(':e!\rve')
+            s.wait('VISUAL')
+            s.wait('1:4')
+            s.send('yP\x13')
+            assert file.read_text() == 'life()\nlife\nnext\n'
+            s.send('u\x13')
+            assert file.read_text() == 'life()\nnext\n'
+        elif what == 'line-edit':
+            file = root/'demo.py'
+            original = file.read_text()
+            s.send(' ffdemo.py\r')
+            s.send('vj\x1f\x13')
+            s.wait('VISUAL')
+            assert file.read_text() == '# number = 42\n# result = number+1\nprint("result", result)\n'
+            s.send('\x1b[47;5u\t\x13')
+            assert file.read_text().startswith('    number = 42\n    result =')
+            s.send('\x1b[Z\x13')
+            assert file.read_text() == original
+            s.send('\x1b')
+            s.send('>>\x13')
+            assert file.read_text().startswith('number = 42\n    result')
+            s.send('<<\x1b[1;2A>\x13')
+            assert file.read_text().startswith('    number = 42\n    result =')
+            s.send('<\x1b')
+            s.send(drag(42, 3, 43, 5))
+            s.wait('VISUAL')
+            s.send('\x1f\x13')
+            assert all(line.startswith('# ') for line in file.read_text().splitlines())
+            s.send('u\x13')
+            assert file.read_text() == original
+            s.send(' ffmain.rs\rj\x1f\x13')
+            assert (root/'src/main.rs').read_text().splitlines()[1] == ' // let number = 42;'
+            s.send('gcc\x13')
+            assert (root/'src/main.rs').read_text().splitlines()[1] == ' let number = 42;'
+        elif what == 'auto-pairs':
+            file = root/'demo.py'
+            file.write_text('')
+            s.send(' ffdemo.py\riprint(')
+            s.wait('print()')
+            s.wait('1:7')
+            s.send('[{"')
+            s.wait('print([{""}])')
+            s.send('ключ": \'данные')
+            s.wait('print([{"ключ": \'данные\'}])')
+            s.send("'}])\x13")
+            assert file.read_text() == """print([{"ключ": 'данные'}])"""
+            s.send('\r{\r')
+            s.wait('3:5')
+            s.send('(\x7f\x1b[200~[\x1b[201~\x13')
+            assert file.read_text().endswith('\n{\n    [\n}')
+            s.send('\x1b')
+        elif what == 'completion':
+            s.send(' ffdemo.py\rGi')
+            s.send('nu')
+            s.wait('var number')
+            s.send('\r = ret')
+            s.wait('key return')
+            s.send('\x19\x1b:w\r')
+            assert (root/'demo.py').read_text().endswith('number = return')
+            s.send(' ffmain.rs\rGile')
+            s.wait('key let')
+            s.send('\r res')
+            s.wait('var result')
+            s.send('\r = n\x00\x1b[32;5u\x1b[27;5;32~')
+            s.wait('Ctrl+N / Ctrl+P')
+            assert 'var number' not in s.read(.02)
+            s.send('\x0e')
+            s.wait('var number')
+            s.send('\x05')
+            s.wait('Ctrl+N / Ctrl+P')
+            s.send('\x10')
+            s.wait('var number')
+            s.send('\r;\x1b:w\r')
+            assert (root/'src/main.rs').read_text().endswith('let result = number;')
+        elif what == 'edit':
+            s.send(' ffде')
+            s.send('\x1b')
+            s.send(' ffdemo\r')
+            s.send('i# Привет\r\x1bu\x12 w')
+            assert (root/'demo.py').read_text().startswith('# Привет\nnumber')
+            s.send('/result\r')
+            s.wait('3:1')
+            s.send('dd:qa\r')
+            s.wait('Есть правки')
+            s.send('n')
+            s.send('u')
+            s.send(' h')
+            s.wait('НАВИГАЦИЯ')
+            s.send('\x1b')
+        elif what == 'git-tree':
+            s.send(' gg')
+            s.wait('Staged (1)')
+            s.wait('Unstaged (1)')
+            s.wait('Untracked (35)')
+            assert s.read(.02).count('MM demo.py') == 2
+            s.send('3')
+            s.wait('▸ src/')
+            assert '?? item-' not in s.read(.02)
+            s.send('\x1b[<0;4;21M')
+            s.wait('▸ new/')
+            s.send('\x1b[<0;6;22M')
+            s.wait('?? item-00.txt')
+            s.send('G')
+            s.wait('?? item-34.txt')
+            s.send('gg')
+            s.wait('Untracked (35)')
+            s.send('\x1b[6~')
+            s.wait('?? item-12.txt')
+            assert '?? item-00.txt' not in s.read(.02)
+            s.send('\x1b[<0;10;20M')
+            s.wait('content-12')
+            s.send('\x1b')
+            s.send('\x1b[5~')
+            s.wait('Untracked (35)')
+            s.send('\x1b[<0;6;22M')
+            s.wait('▸ new/')
+            assert '?? item-' not in s.read(.02)
+            s.send('1\r')
+            s.wait('HEAD → индекс')
+            s.wait('number = 77')
+            s.send('\x1b2\r')
+            s.wait('Индекс → рабочая копия')
+            s.wait('number = 88')
+            s.send('\x1b0')
+            s.wait('Untracked (35)')
+        elif what == 'git-review':
+            s.send(' ffdemo.py\r')
+            s.send(' gg')
+            s.wait(' M demo.py')
+            s.send(' z\t\x1b[C\r')
+            s.wait('Размеры сохранены')
+            assert json.loads(settings.read_text())['layout']['git_files_width'] == 42
+            s.send(' h')
+            s.wait('От правки до отправки коммита')
+            s.send('\x1b')
+            s.wait(' M demo.py')
+            s.send('\r')
+            s.wait('Diff · demo.py')
+            s.send(drag(62, 6, 70, 6))
+            assert json.loads(settings.read_text())['layout']['diff_left_width'] == 70
+            s.send(' h')
+            s.wait('От правки до отправки коммита')
+            s.send('\x1b')
+            s.wait('DIFF')
+            s.wait('Индекс → рабочая копия')
+            s.wait('number = 42')
+            s.wait('number = 77')
+            s.send('gt')
+            s.wait('NORMAL')
+            s.send('gt')
+            s.wait('DIFF')
+            s.send('\x1b[<0;4;3M')
+            s.wait('Нет изменений')
+            s.send('\x1b')
+            s.wait('M  demo.py')
+            s.send('D')
+            s.wait('HEAD → индекс')
+            s.send('\x1b[<0;15;3M')
+            s.wait('Откатить фрагмент')
+            s.send('\x1b[<0;112;36M')
+            s.wait('Нет изменений')
+            assert demo.read_text() == original
+            s.send('\x1b')
+            s.wait('История h')
+            s.send('\x1b[<0;32;19M')
+            s.wait('baseline')
+            s.send('\x1b[<0;4;4M')
+            s.wait('Cargo.toml')
+            s.send('\x1b[<0;4;4M')
+            s.wait('После коммита')
+            s.send(':restart\r')
+            s.wait('После коммита')
+            assert s.starts == 2
+            s.wait('История ×')
+            s.wait('demo.py ×')
+            s.send(' ft')
+            s.wait('Вкладки  3/3')
+            s.wait('История Git')
+            s.send('git\r')
+            s.wait('LOG ')
+            s.send('L')
+            s.wait('После коммита')
+            s.send('E')
+            s.wait('FILES')
+            s.send('E')
+            s.wait('DIFF')
+            s.send('\x1b')
+            s.wait('LOG ')
+        elif what in ('git-preview', 'no-git'):
+            s.send(' ffdemo.py\ri')
+            git_click = '\x1b[<0;106;1M\x1b[<0;106;1m'
+            s.send(git_click)
+            s.wait('Git · просмотр' if what == 'git-preview' else 'нет репозитория Git')
+            s.send('commit')
+            s.wait('commitnumber')
+            assert not termios.tcgetattr(s.slave)[3] & (termios.ICANON | termios.ECHO)
+            if what == 'git-preview':
+                s.send(git_click)
+                assert 'Git · просмотр' not in s.read(.02)
+                s.send('\x1b gg')
+                s.wait('PANEL')
+                s.send('\x1b')
+            else:
+                s.send('\x1b')
+            s.send(' q')
+            s.wait('Есть правки')
+            s.send('n')
+            s.wait('commitnumber')
+            s.send(' qy')
+            s.wait('FILES')
+            assert (root/'demo.py').read_text().startswith('number')
+        elif what == 'tab-search':
+            shift = '\x1b[57441;2u'
+            release = '\x1b[57441;1:3u'
+            double_shift = (shift + release) * 2
+            s.send(' ffdemo.py\r ffmain.rs\r')
+            s.send(shift + '\x1b[101:69;2;69u\x1b[101:69;2:3u' + release)
+            s.wait('FILES')
+            s.send('E')
+            s.wait('NORMAL')
+            s.send('L')
+            s.wait('print("result"')
+            s.send('H')
+            s.wait('fn main()')
+            s.send(double_shift)
+            s.wait('Вкладки  2/2')
+            s.wait('src/main.rs')
+            s.send('missing\r')
+            s.wait('Ничего не найдено')
+            s.send('\x1b[117;5uDEMO\x1b[13u')
+            s.wait('print("result"')
+            s.send(' ftSRC/')
+            s.wait('Вкладки  1/2')
+            s.send('\x1b[<0;24;4M')
+            s.wait('fn main()')
+            s.send(double_shift + '\x1b[A\r')
+            s.wait('print("result"')
+            s.send('\x1b[105;;105u' + shift + '\x1b[104:72;2;72u' + release +
+                   shift + '\x1b[108:76;2;76u' + release + '\x1b[1103::122;;1103u')
+            s.wait('HLяnumber')
+            s.send(double_shift + '\x1b[27u')
+            s.wait('INSERT')
+            s.send('\x1b[27u\x1b[115;5u')
+            assert (root/'demo.py').read_text().startswith('HLяnumber')
+        elif what == 'tabs':
+            s.send(' ffdemo.py\r ffmain.rs\r')
+            s.wait('main.rs ×')
+            s.send('i// draft\x1bH')
+            s.send('i# keep\x1b Q')
+            s.wait('s сохранить')
+            s.send('\x1b')
+            s.wait('● main.rs ×')
+            s.send(' Qs')
+            s.wait('● demo.py ×')
+            assert 'main.rs ×' not in s.read(.02)
+            assert (root/'src/main.rs').read_text().startswith('// draft')
+            assert (root/'demo.py').read_text().startswith('number')
+            s.send(':e!\r ffmain.rs\r')
+            s.send(' q')
+            s.wait('demo.py ×')
+            assert 'main.rs ×' not in s.read(.02)
+            s.send('i#\x1b')
+            s.wait('● demo.py ×')
+            s.send('\x1b[<0;43;2M')
+            s.wait('Есть правки')
+            s.send('y')
+            s.wait('FILES')
+        elif what == 'mouse':
+            s.send('\x1b[<0;4;5M')
+            s.wait('NORMAL')
+            s.send('\x1b[<0;32;4M')
+            s.wait('●    2')
+            s.send(' eaновый.py\r')
+            s.send('i# file\x1b:w\r')
+            assert (root/'новый.py').read_text() == '# file'
+            s.send(' er' + '\x7f'*8 + 'test.py\r')
+            assert (root/'test.py').is_file()
+            s.send('Dn')
+            assert (root/'test.py').is_file()
+            s.send('Dy')
+            assert not (root/'test.py').exists()
+            s.send('Aпапка\r')
+            assert (root/'папка').is_dir()
+            s.send('Dy')
+            assert not (root/'папка').exists()
+        elif what == 'memory':
+            for n in range(10):
+                (root/f't{n}.rs').write_text('fn test() { let x = "привет"; }\n'*1000)
+                s.send(f' fft{n}.rs\r',.08)
+                s.wait(f't{n}.rs')
+            s.send(' h')
+        else:
+            rs = what.startswith('rust')
+            s.send(' ffmain.rs\r' if rs else ' ffdemo.py\r')
+            s.wait('NORMAL')
+            s.send(' rr')
+            s.wait('exit code 0',30)
+            s.wait('result 43')
+            if what.endswith('dap'):
+                s.send(('jj' if rs else 'j')+' db dd')
+                s.wait('LOCALS',10)
+                s.wait('number = 42')
+                s.send(drag(62, 20, 67, 20))
+                assert json.loads(settings.read_text())['layout']['debug_variables_width'] == 67
+                s.send(' dn')
+                s.wait('result = 43')
+                s.send('\x1b[<0;14;19M')
+                s.wait('PANEL')
+                s.send(' dc')
+                s.wait('exit code 0',10)
+                s.wait('NORMAL')
+                assert not termios.tcgetattr(s.slave)[3] & (termios.ICANON | termios.ECHO)
+                s.send('0i#edit\x1b')
+                s.wait('#edit')
+    finally:
+        s.close(what=='memory')
+    print(what, 'ok',flush=True)
+
+
+if __name__ == '__main__':
+    for what in (sys.argv[1:] or ['memory','projects','sessions','project-search','text-search','explorer-search','file-copy','settings','resize','help','code-tools','yaml','words','line-edit','auto-pairs','completion','edit','mouse','tabs','tab-search','no-git','git-preview','git-review','git-tree','python-project','python-dap','python-tty','python-steps','rust']):
+        with tempfile.TemporaryDirectory() as d:
+            project = Path(d) / 'project'
+            project.mkdir()
+            test(project, what)
+

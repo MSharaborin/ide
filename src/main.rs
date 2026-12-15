@@ -1,0 +1,330 @@
+mod actions;
+mod analysis;
+mod completion;
+mod debug;
+mod definition;
+mod diff;
+mod editor;
+mod explorer;
+mod git;
+mod help;
+mod lsp;
+mod projects;
+mod python;
+mod resize;
+mod review;
+mod ruff;
+mod runner;
+mod search;
+mod session;
+mod settings;
+mod substitute;
+mod syntax;
+mod terminal;
+mod ui;
+mod workflow;
+
+use debug::Debugger;
+use editor::{Buffer, Selection};
+use explorer::Tree;
+use git::Git;
+use review::View;
+use runner::{Job, Log};
+use std::{
+    env, fs, io,
+    path::{Path, PathBuf},
+    sync::atomic::Ordering,
+};
+use terminal::{Key, Terminal};
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum Focus {
+    Editor,
+    Tree,
+    Panel,
+}
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum Panel {
+    Output,
+    Debug,
+    Git,
+    Help,
+}
+enum Ask {
+    Command,
+    Replace(substitute::Plan),
+    Venv,
+    Find,
+    Explorer,
+    Tabs { was_insert: bool },
+    New(PathBuf, bool),
+    Rename(PathBuf),
+    Delete(PathBuf),
+    Commit,
+    Branches,
+    Branch,
+    Binary(bool),
+    Quit(bool),
+    CloseOthers(View, Option<PathBuf>),
+    Restart,
+    Switch(PathBuf),
+    Discard,
+}
+struct Prompt {
+    ask: Ask,
+    label: String,
+    text: String,
+    items: Vec<String>,
+    index: usize,
+}
+impl Prompt {
+    fn filtered(&self) -> impl Iterator<Item = (usize, &String)> {
+        let q = self.text.to_lowercase();
+        self.items
+            .iter()
+            .enumerate()
+            .filter(move |(_, name)| q.is_empty() || name.to_lowercase().contains(&q))
+    }
+    fn matches(&self) -> impl Iterator<Item = &String> {
+        self.filtered().map(|(_, name)| name)
+    }
+    fn picker_layout(&self, app: &App) -> (usize, usize, usize, usize) {
+        let (w, h) = app.size;
+        let (left, width, rows) = if matches!(self.ask, Ask::Explorer) {
+            (
+                0,
+                app.dimension(resize::Divider::Sidebar) - 1,
+                app.layout().1.saturating_sub(3).max(1),
+            )
+        } else {
+            let width = w.saturating_sub(4).min(88);
+            ((w - width) / 2, width, h.saturating_sub(5).clamp(1, 16))
+        };
+        (left, width, self.index / rows * rows, rows)
+    }
+}
+struct App {
+    tree: Tree,
+    tree_visible: bool,
+    tabs: Vec<Buffer>,
+    view: View,
+    tab: usize,
+    focus: Focus,
+    panel: Option<Panel>,
+    prompt: Option<Prompt>,
+    menu: Option<projects::Menu>,
+    search: Option<search::Search>,
+    insert: bool,
+    prefix: String,
+    register: Option<editor::Register>,
+    message: String,
+    exit: bool,
+    restart: Option<PathBuf>,
+    restoring: session::Reviews,
+    git: Git,
+    log: Log,
+    job: Option<Job>,
+    debug: Debugger,
+    raw: Vec<u8>,
+    exe: Option<PathBuf>,
+    bins: Vec<(String, String)>,
+    cargo_dir: PathBuf,
+    size: (usize, usize),
+    tab_areas: Vec<(usize, usize, usize)>,
+    panel_scroll: usize,
+    help: help::Help,
+    settings: settings::Settings,
+    resize: Option<resize::Resize>,
+    lsp: lsp::Manager,
+    ruff: ruff::Checker,
+    jumps: Vec<definition::Position>,
+    drag_line: Option<usize>,
+    completion: Option<completion::Completion>,
+}
+impl App {
+    fn new(dir: PathBuf) -> io::Result<Self> {
+        let mut git = Git::new(&dir);
+        if git.root.join(".git").exists() {
+            git.start(git::Action::Status)?;
+        }
+        Ok(Self {
+            tree: Tree::new(dir.clone())?,
+            tree_visible: true,
+            tabs: vec![],
+            view: View::File,
+            tab: 0,
+            focus: Focus::Tree,
+            panel: None,
+            prompt: None,
+            menu: None,
+            search: None,
+            insert: false,
+            prefix: String::new(),
+            register: None,
+            message: String::new(),
+            exit: false,
+            restart: None,
+            restoring: Default::default(),
+            git,
+            log: Log::default(),
+            job: None,
+            debug: Debugger::default(),
+            raw: vec![],
+            exe: None,
+            bins: vec![],
+            cargo_dir: dir,
+            size: (100, 30),
+            tab_areas: vec![],
+            panel_scroll: 0,
+            help: help::Help::default(),
+            settings: settings::Settings::default(),
+            resize: None,
+            lsp: Default::default(),
+            ruff: Default::default(),
+            jumps: vec![],
+            drag_line: None,
+            completion: None,
+        })
+    }
+    fn open(&mut self, path: &Path) -> io::Result<()> {
+        self.completion = None;
+        self.drag_line = None;
+        if let Some(b) = self.tabs.get_mut(self.tab) {
+            b.anchor = None;
+        }
+        if let Some(i) = self.tabs.iter().position(|b| b.path == path) {
+            self.tab = i
+        } else {
+            let b = Buffer::load(path)?;
+            self.tabs.push(b);
+            self.tab = self.tabs.len() - 1
+        }
+        self.view = View::File;
+        self.focus = Focus::Editor;
+        self.insert = false;
+        self.tree.select(path);
+        Ok(())
+    }
+    fn ask(&mut self, ask: Ask, label: &str, items: Vec<String>) {
+        self.menu = None;
+        self.search = None;
+        self.insert = false;
+        self.prompt = Some(Prompt {
+            ask,
+            label: label.into(),
+            text: String::new(),
+            items,
+            index: 0,
+        })
+    }
+    fn panel(&mut self, p: Panel, focus: bool) {
+        self.insert = false;
+        self.panel = Some(p);
+        self.panel_scroll = 0;
+        if focus {
+            self.focus = Focus::Panel
+        }
+    }
+    fn editor_focus(&mut self) {
+        self.insert = false;
+        if self.tabs.is_empty() && self.view == View::File {
+            self.tree_visible = true;
+            self.focus = Focus::Tree
+        } else {
+            self.focus = Focus::Editor
+        }
+    }
+    fn run(&mut self, term: &Terminal) -> io::Result<()> {
+        let mut redraw = true;
+        let mut input = terminal::Input::default();
+        while !self.exit && !terminal::QUIT.load(Ordering::Relaxed) {
+            let size = term.size();
+            if size != self.size {
+                redraw = true;
+                self.size = size
+            }
+            match self.tick() {
+                Ok(changed) => redraw |= changed,
+                Err(e) => {
+                    self.message = e.to_string();
+                    redraw = true
+                }
+            }
+            if redraw {
+                self.draw()?;
+                redraw = false
+            }
+            let timeout = if self.job.is_some()
+                || self.lsp.waiting()
+                || self.git.job.is_some()
+                || self.search.as_ref().is_some_and(search::Search::running)
+            {
+                12
+            } else {
+                120
+            };
+            if let Some(key) = input.key(timeout)?
+                && key != Key::Unknown
+                && (self.resize.is_some()
+                    || self.drag_line.is_some()
+                    || !matches!(key, Key::Release(..) | Key::Mouse(_, _, 32..=63)))
+            {
+                self.message.clear();
+                if let Err(e) = self.handle(key) {
+                    self.message = e.to_string()
+                }
+                redraw = true
+            }
+        }
+        Ok(())
+    }
+}
+fn main() -> io::Result<()> {
+    let path = env::args_os().nth(1).unwrap_or_else(|| ".".into());
+    if path == "--install-ty" {
+        return settings::install_ty();
+    }
+    if path == "--help" || path == "-h" {
+        println!("ide [папка или файл]  ·  Space h — помощь  ·  :qa — выход");
+        println!(
+            "./ide --install — установить IDE и ty  ·  ide --install-ty — проверить и установить ty"
+        );
+        return Ok(());
+    }
+    let path = fs::canonicalize(path)?;
+    let dir = if path.is_file() {
+        path.parent().unwrap()
+    } else {
+        &path
+    };
+    let mut app = App::new(dir.into())?;
+    let term = Terminal::enter()?;
+    if let Err(e) = app.reload_settings() {
+        app.message = format!("Настройки по умолчанию · {e}");
+    } else {
+        app.message.clear();
+    }
+    app.load_session();
+    if path.is_file() {
+        app.restoring.active = None;
+        app.open(&path)?;
+    }
+    app.remember_project();
+    let result = app.run(&term);
+    drop(term);
+    if let Some(executable) = app.restart.take() {
+        use std::os::unix::process::CommandExt;
+        let mut command = std::process::Command::new(executable);
+        command.arg(&app.tree.root);
+        // Drop the old process groups and pipes before replacing this process.
+        drop(app);
+        return Err(command.exec());
+    }
+    if let Err(e) = app.save_session() {
+        eprintln!("Не удалось сохранить вкладки · {e}");
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests;

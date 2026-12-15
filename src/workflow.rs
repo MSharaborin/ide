@@ -1,0 +1,454 @@
+use super::*;
+use crate::{
+    git::Action,
+    runner::{Kind, Msg},
+};
+use serde_json::Value;
+use std::{process::Command, sync::mpsc::TryRecvError};
+
+impl App {
+    fn check_git(&self) -> io::Result<()> {
+        if !self.git.root.join(".git").exists() {
+            return Err(io::Error::other("В этой папке нет репозитория Git"));
+        }
+        Ok(())
+    }
+
+    pub fn toggle_git_preview(&mut self) -> io::Result<()> {
+        if self.panel == Some(Panel::Git) {
+            self.panel = None;
+            if self.focus == Focus::Panel {
+                self.editor_focus();
+            }
+            return Ok(());
+        }
+        self.check_git()?;
+        if self.git.job.is_none() {
+            self.git.start(Action::Status)?;
+        }
+        if self.focus == Focus::Panel {
+            self.editor_focus();
+        }
+        self.panel = Some(Panel::Git);
+        Ok(())
+    }
+
+    pub fn git_action(&mut self, action: Action) -> io::Result<()> {
+        self.check_git()?;
+        if matches!(action, Action::Pull | Action::Switch(_) | Action::Create(_))
+            && (self.tabs.iter().any(Buffer::dirty) || self.job.is_some())
+        {
+            return Err(io::Error::other("Сохраните файлы и завершите запуск"));
+        }
+        if !matches!(action, Action::Status) || self.git.job.is_none() {
+            self.git.start(action)?;
+        }
+        self.panel(Panel::Git, true);
+        Ok(())
+    }
+    fn poll_git(&mut self) -> io::Result<bool> {
+        let Some(job) = self.git.job.as_mut() else {
+            return Ok(false);
+        };
+        let mut changed = false;
+        for _ in 0..256 {
+            match job.rx.try_recv() {
+                Ok(Msg::Raw(data)) => self.git.raw = data,
+                Ok(Msg::Error(s) | Msg::Line(s)) => {
+                    self.git.log.push(&s);
+                    changed = true
+                }
+                Ok(_) => (),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    let Some(code) = job.finished()? else { break };
+                    let kind = self.git.job.take().unwrap().kind;
+                    let refresh_diff = std::mem::take(&mut self.git.refresh_diff);
+                    match kind {
+                        Kind::Status if code == 0 && !self.git.raw.is_empty() => {
+                            self.git.status();
+                            if refresh_diff && let Some(d) = &self.git.diff {
+                                let mut source = d.source.clone();
+                                source.untracked = source.version == diff::Version::Work
+                                    && self
+                                        .git
+                                        .files
+                                        .iter()
+                                        .any(|f| f.path == source.path && f.status == "??");
+                                self.git.start(Action::Inspect(source))?;
+                                self.git.refresh_diff = true;
+                            }
+                        }
+                        Kind::Branches if code == 0 => {
+                            let names = String::from_utf8_lossy(&self.git.raw)
+                                .lines()
+                                .map(String::from)
+                                .collect();
+                            self.ask(Ask::Branches, "Ветка", names)
+                        }
+                        Kind::Git => {
+                            self.git.log.push(&format!("git · exit {code}"));
+                            self.reload()?;
+                            self.git.start(Action::Status)?
+                        }
+                        Kind::Diff => {
+                            let restored = self.restoring.diff.take();
+                            let source = self.git.pending.take().unwrap();
+                            if refresh_diff && self.git.diff.is_none() {
+                                return Ok(true);
+                            }
+                            if !source.success(code) {
+                                return Err(io::Error::other(
+                                    self.git
+                                        .log
+                                        .lines
+                                        .back()
+                                        .cloned()
+                                        .unwrap_or_else(|| format!("git diff · exit {code}")),
+                                ));
+                            }
+                            let mut diff =
+                                diff::Diff::parse(source, std::mem::take(&mut self.git.raw))?;
+                            if diff.source.version == diff::Version::Index
+                                && self
+                                    .git
+                                    .files
+                                    .iter()
+                                    .any(|f| f.path == diff.source.path && f.old.is_some())
+                            {
+                                diff.writable = false;
+                                diff.note = "Переименование · s в панели Git".into();
+                            }
+                            if let Some(old) = &self.git.diff
+                                && old.source.path == diff.source.path
+                                && old.source.version == diff.source.version
+                            {
+                                diff.select(old.current);
+                            }
+                            if let Some((_, hunk)) = &restored {
+                                diff.select(*hunk);
+                            }
+                            self.git.diff = Some(diff);
+                            if !refresh_diff
+                                && (restored.is_none() || self.restoring.active == Some(View::Diff))
+                            {
+                                self.restoring.active = None;
+                                self.show_review(View::Diff);
+                            }
+                        }
+                        Kind::History(page) => {
+                            let restored = self.restoring.history.take();
+                            if code == 0 || (code == 128 && self.git.unborn) {
+                                if code == 128 {
+                                    self.git.log = Log::default();
+                                }
+                                let mut history = review::History::parse(&self.git.raw, page);
+                                if let Some((_, selected)) = restored {
+                                    history.set(selected);
+                                }
+                                self.git.history = Some(history);
+                                if restored.is_none()
+                                    || self.restoring.active == Some(View::History)
+                                {
+                                    self.restoring.active = None;
+                                    self.show_review(View::History);
+                                }
+                            } else {
+                                self.message = format!("Git · exit {code}");
+                            }
+                        }
+                        Kind::Files if code == 0 => {
+                            if let Some(history) = self.git.history.as_mut() {
+                                let files = self
+                                    .git
+                                    .raw
+                                    .split(|&b| b == 0)
+                                    .filter(|p| !p.is_empty())
+                                    .map(git::path)
+                                    .collect();
+                                history.files = Some(files);
+                                history.file = 0;
+                            }
+                        }
+                        _ => self.message = format!("Git · exit {code}"),
+                    }
+                    self.resume_reviews()?;
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(changed)
+    }
+    pub fn reload(&mut self) -> io::Result<()> {
+        self.tree.refresh()?;
+        self.tabs.retain_mut(|b| {
+            if b.dirty() {
+                return true;
+            }
+            if let Ok(mut next) = Buffer::load(&b.path) {
+                if next.lines != b.lines {
+                    next.go(b.y, b.x);
+                    next.points = std::mem::take(&mut b.points);
+                    *b = next;
+                }
+                true
+            } else {
+                false
+            }
+        });
+        self.tab = self.tab.min(self.tabs.len().saturating_sub(1));
+        Ok(())
+    }
+    pub fn launch(&mut self, debug: bool) -> io::Result<()> {
+        if self.view != View::File {
+            return Err(io::Error::other("Для запуска перейдите во вкладку файла"));
+        }
+        if self.job.is_some() {
+            return Err(io::Error::other("Уже запущено · Space r s"));
+        }
+        if self.tabs.is_empty() && !self.tree.root.join("Cargo.toml").is_file() {
+            return Err(io::Error::other("Откройте файл Python или проект Cargo"));
+        }
+        self.save_all()?;
+        let b = self.tabs.get(self.tab);
+        let path = b
+            .map(|b| b.path.clone())
+            .unwrap_or_else(|| self.tree.root.join("Cargo.toml"));
+        let py = b.is_some_and(|b| b.lang() == "Python");
+        self.log = Log::default();
+        self.exe = None;
+        self.raw.clear();
+        self.panel(if debug { Panel::Debug } else { Panel::Output }, false);
+        self.editor_focus();
+        let root = &self.tree.root;
+        if py {
+            let mut cmd = Command::new(self.settings.python(root));
+            cmd.envs(self.settings.python_env(root)?)
+                .arg("-u")
+                .arg(&path);
+            self.log.push(&format!(
+                "{} {}",
+                if debug { "Debug" } else { "Run" },
+                path.display()
+            ));
+            self.job = Some(if debug {
+                self.debug.start(root, &path, true, &self.settings)?
+            } else {
+                Job::spawn(&mut cmd, Kind::Run, root)?
+            });
+        } else {
+            self.cargo_dir = path
+                .ancestors()
+                .skip(1)
+                .take_while(|p| p.starts_with(root))
+                .find(|p| p.join("Cargo.toml").is_file())
+                .or_else(|| root.join("Cargo.toml").is_file().then_some(root.as_path()))
+                .ok_or_else(|| io::Error::other("Нет Cargo.toml или активного .py"))?
+                .into();
+            self.job = Some(Job::spawn(
+                Command::new(self.settings.tool("cargo").unwrap_or("cargo")).args([
+                    "metadata",
+                    "--format-version=1",
+                    "--no-deps",
+                ]),
+                Kind::Metadata(debug),
+                &self.cargo_dir,
+            )?)
+        }
+        Ok(())
+    }
+    pub fn cargo(&mut self, n: usize, debug: bool) -> io::Result<()> {
+        let (pkg, bin) = &self.bins[n];
+        let mut cmd = Command::new(self.settings.tool("cargo").unwrap_or("cargo"));
+        let sub = if debug { "build" } else { "run" };
+        self.log
+            .push(&format!("$ cargo {sub} -p {pkg} --bin {bin}"));
+        cmd.args([sub, "-p", pkg, "--bin", bin]);
+        if debug {
+            cmd.arg("--message-format=json-render-diagnostics");
+        }
+        self.job = Some(Job::spawn(
+            &mut cmd,
+            if debug { Kind::Build } else { Kind::Run },
+            &self.cargo_dir,
+        )?);
+        Ok(())
+    }
+    pub fn stop(&mut self) -> io::Result<()> {
+        if let Some(job) = self.job.as_mut() {
+            if matches!(job.kind, Kind::Dap) && self.debug.stop_time.is_none() {
+                self.debug.stop(job)?
+            } else {
+                job.stop()
+            }
+        }
+        Ok(())
+    }
+    pub fn breakpoint(&mut self) -> io::Result<()> {
+        if let Some(b) = self.tabs.get_mut(self.tab) {
+            if !b.points.remove(&b.y) {
+                b.points.insert(b.y);
+            }
+            if let Some(job) = self.job.as_mut().filter(|j| matches!(j.kind, Kind::Dap)) {
+                self.debug
+                    .set(job, &b.path, &b.points.iter().copied().collect::<Vec<_>>())?
+            }
+        }
+        Ok(())
+    }
+    pub fn jump_breakpoint(&mut self, forward: bool) -> io::Result<()> {
+        let Some(b) = self.tabs.get(self.tab) else {
+            return Ok(());
+        };
+        let here = (self.tab, b.y);
+        let mut points = self
+            .tabs
+            .iter()
+            .enumerate()
+            .flat_map(|(i, b)| b.points.iter().map(move |&row| (i, row)));
+        let target = if forward {
+            points.clone().find(|&p| p > here).or_else(|| points.next())
+        } else {
+            points
+                .clone()
+                .rfind(|&p| p < here)
+                .or_else(|| points.next_back())
+        };
+        let Some((tab, row)) = target else {
+            return Err(io::Error::other("Нет точек останова · F9 или Space d b"));
+        };
+        self.open(&self.tabs[tab].path.clone())?;
+        self.tabs[self.tab].go(row, 0);
+        Ok(())
+    }
+    pub fn debug_step(&mut self, command: &str) -> io::Result<()> {
+        let Some(job) = self.job.as_mut().filter(|j| matches!(j.kind, Kind::Dap)) else {
+            return Err(io::Error::other("Запустите отладку · F5 или Space d d"));
+        };
+        self.debug.step(job, command)?;
+        if self.debug.paused {
+            self.show_pause()?;
+        }
+        Ok(())
+    }
+    fn show_pause(&mut self) -> io::Result<()> {
+        if let Some((path, line)) = self.debug.pause().location.clone()
+            && path.is_file()
+        {
+            self.open(&path)?;
+            self.tabs[self.tab].go(line, 0);
+        }
+        self.panel(Panel::Debug, false);
+        Ok(())
+    }
+    pub fn tick(&mut self) -> io::Result<bool> {
+        let mut changed = self.poll_git()?;
+        changed |= self.poll_search()?;
+        changed |= self.poll_languages();
+        changed |= self.poll_ruff()?;
+        for _ in 0..256 {
+            let Some(job) = self.job.as_mut() else { break };
+            if matches!(job.kind, Kind::Dap) && self.debug.timeout() {
+                job.stop()
+            }
+            match job.rx.try_recv() {
+                Ok(Msg::Raw(buf)) => self.raw = buf,
+                Ok(Msg::Stream(chunk)) => self.log.append(&chunk),
+                Ok(Msg::Line(line)) => {
+                    if matches!(job.kind, Kind::Build)
+                        && let Ok(value) = serde_json::from_str::<Value>(&line)
+                    {
+                        if value["reason"] == "compiler-artifact"
+                            && value["target"]["kind"][0] == "bin"
+                            && let Some(p) = value["executable"].as_str()
+                        {
+                            self.exe = Some(p.into())
+                        }
+                    } else {
+                        self.log.push(&line)
+                    }
+                }
+                Ok(Msg::Error(s)) => {
+                    self.log.push(&s);
+                    job.stop()
+                }
+                Ok(Msg::Packet(p)) => {
+                    let trace = p["command"] == "stackTrace" && !self.debug.in_history();
+                    let points = if p["event"] == "initialized" {
+                        self.tabs
+                            .iter()
+                            .filter(|b| !b.points.is_empty())
+                            .map(|b| (b.path.clone(), b.points.iter().copied().collect()))
+                            .collect()
+                    } else {
+                        Default::default()
+                    };
+                    self.debug.receive(job, p, &points, &mut self.log)?;
+                    if trace && self.debug.paused {
+                        self.show_pause()?;
+                    }
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    let Some(code) = job.finished()? else { break };
+                    let job = self.job.take().unwrap();
+                    match job.kind {
+                        Kind::Dap
+                            if !job.cancelled && code != 0 && self.debug.fallback.is_some() =>
+                        {
+                            let path = self.debug.fallback.take().unwrap();
+                            self.log
+                                .push("debugpy недоступен · отладка через Python bdb");
+                            self.job = Some(self.debug.local_python(
+                                &self.tree.root,
+                                &path,
+                                &self.settings,
+                            )?);
+                        }
+                        Kind::Metadata(debug) if code == 0 => {
+                            self.bins = runner::binaries(&self.raw)?;
+                            self.raw = vec![];
+                            match self.bins.len() {
+                                0 => self.log.push("Нет исполняемых целей Cargo"),
+                                1 => self.cargo(0, debug)?,
+                                _ => self.ask(
+                                    Ask::Binary(debug),
+                                    "Cargo",
+                                    self.bins
+                                        .iter()
+                                        .map(|(p, b)| format!("{p} / {b}"))
+                                        .collect(),
+                                ),
+                            }
+                        }
+                        Kind::Build if code == 0 => {
+                            let path = self.exe.take().ok_or_else(|| {
+                                io::Error::other("Cargo не вернул путь к программе")
+                            })?;
+                            self.log.push(&format!("Debug {}", path.display()));
+                            self.job = Some(self.debug.start(
+                                &self.cargo_dir,
+                                &path,
+                                false,
+                                &self.settings,
+                            )?);
+                        }
+                        _ => {
+                            self.debug = Debugger::default();
+                            if self.focus == Focus::Panel
+                                && matches!(self.panel, Some(Panel::Debug | Panel::Output))
+                            {
+                                self.editor_focus();
+                            }
+                            self.log
+                                .push(&format!("Process finished with exit code {code}"));
+                        }
+                    }
+                    return Ok(true);
+                }
+            }
+            changed = true
+        }
+        Ok(changed)
+    }
+}
