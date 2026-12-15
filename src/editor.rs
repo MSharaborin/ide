@@ -532,6 +532,92 @@ impl Buffer {
         Some(from..=to)
     }
 
+    // Row and byte offsets, with an exclusive end. Without a selection
+    // these commands act on the single character under the cursor.
+    fn edit_bounds(&self) -> (Pos, Pos) {
+        if matches!(self.anchor, Some(Selection::Lines(_))) {
+            let rows = self.selected_rows();
+            let end = *rows.end();
+            return ((*rows.start(), 0), (end, self.lines[end].len()));
+        }
+        let pos = (self.y, self.x);
+        let ((start, left), (end, right)) = self.text_span().unwrap_or((pos, pos));
+        (
+            (start, byte(&self.lines[start], left)),
+            (end, byte(&self.lines[end], right + 1)),
+        )
+    }
+
+    pub fn replace_char(&mut self, c: char) {
+        let ((start, left), (end, right)) = self.edit_bounds();
+        if start == end && left == right && !matches!(self.anchor, Some(Selection::Lines(_))) {
+            return;
+        }
+        let before = &self.lines[start][..left];
+        let line = format!("{before}{c}{}", &self.lines[end][right..]);
+        let x = before.chars().count();
+        if start == end && line == self.lines[start] {
+            self.anchor = None;
+            self.go(start, x);
+            return;
+        }
+        self.replace(start, end - start + 1, vec![line], (start, x));
+    }
+
+    pub fn toggle_case(&mut self) {
+        let ((start, left), (end, right)) = self.edit_bounds();
+        let range = |y: usize| {
+            let from = if y == start { left } else { 0 };
+            let to = if y == end { right } else { self.lines[y].len() };
+            from..to
+        };
+        let upper = (start..=end).any(|y| self.lines[y][range(y)].chars().any(char::is_lowercase));
+        let mut lines = self.lines[start..=end].to_vec();
+        let mut anchor = self.anchor;
+        let mut x = self.x;
+        for (y, line) in (start..=end).zip(&mut lines) {
+            let span = range(y);
+            let text = &line[span.clone()];
+            let changed = if upper {
+                text.to_uppercase()
+            } else {
+                text.to_lowercase()
+            };
+            // Unicode case mappings can expand a character, e.g. ß → SS.
+            if y == end
+                && let Some(Selection::Text(ay, ax)) = &mut anchor
+            {
+                let delta = changed.chars().count() as isize - text.chars().count() as isize;
+                let last = if (*ay, *ax) > (self.y, self.x) {
+                    ax
+                } else {
+                    &mut x
+                };
+                *last = last.saturating_add_signed(delta);
+            }
+            line.replace_range(span, &changed);
+        }
+        if lines != self.lines[start..=end] {
+            self.replace(start, lines.len(), lines, (self.y, x));
+            self.anchor = anchor;
+        }
+    }
+
+    pub fn surround_selection(&mut self, open: char) -> bool {
+        let (Some(_), Some(close)) = (self.anchor, closing(open)) else {
+            return false;
+        };
+        let ((start, left), (end, right)) = self.edit_bounds();
+        let mut lines = self.lines[start..=end].to_vec();
+        let last = &mut lines[end - start];
+        let cursor = last[..right].chars().count() + usize::from(start == end);
+        // Insert the closing delimiter first so both offsets refer to the original text.
+        last.insert(right, close);
+        lines[0].insert(left, open);
+        self.replace(start, lines.len(), lines, (end, cursor));
+        true
+    }
+
     pub fn selected_register(&self) -> Register {
         let Some(((start, left), (end, right))) = self.text_span() else {
             return Register::Lines(self.lines[self.selected_rows()].join("\n"));
@@ -736,6 +822,10 @@ impl Buffer {
             .collect();
         let x = indent.chars().count();
         self.replace(self.y, 0, vec![indent], (self.y, x));
+    }
+    pub fn split_line(&mut self, insert: bool) {
+        // NORMAL points at a character, INSERT at the gap before it.
+        self.insert_at(self.x + usize::from(!insert), "\n");
     }
     pub fn newline(&mut self, tab_size: usize, auto_pairs: bool) {
         let indent: String = self

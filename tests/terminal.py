@@ -471,6 +471,11 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
             s.send(drag(43, 3, 40, 3))
             s.wait('VISUAL')
             assert clipboard.read_text() == 'life'
+            s.send('"\x13')
+            s.wait('Сохранено')
+            assert file.read_text().startswith('"life"()')
+            assert clipboard.read_text() == 'life'
+            s.send('u\x13')
             s.send(drag(42, 5, 47, 4))
             assert clipboard.read_text() == 'мир\n界a'
             s.send('\x1b')
@@ -1093,10 +1098,30 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
             assert file.read_text() == 'life()\nlife\nnext\n'
             s.send('u\x13')
             assert file.read_text() == 'life()\nnext\n'
+            s.send('0ve\x1b[57:40;2;40u\x13')
+            s.wait('Сохранено')
+            assert file.read_text() == '(life)()\nnext\n'
+            settings.write_text('{"surround_selection":false}')
+            s.send(':reload\ru0ve(\x13')
+            assert file.read_text() == 'life()\nnext\n'
         elif what == 'line-edit':
             file = root/'demo.py'
             original = file.read_text()
             s.send(' ffdemo.py\r')
+            s.send('viwr')
+            s.wait('Нажмите символ для замены')
+            s.send('я\x13')
+            assert file.read_text().startswith('я = 42\n')
+            s.send('u0viw~\x13')
+            assert file.read_text().startswith('NUMBER = 42\n')
+            s.send('~\x13')
+            assert file.read_text() == original
+            s.send('\x1b0e\x1b[13;2u\x13')
+            assert file.read_text().startswith('number\n = 42\n')
+            s.send('u0li\x1b[27;2;13~\x13')
+            assert file.read_text().startswith('n\number = 42\n')
+            s.send('\x1bu0\x13')
+            assert file.read_text() == original
             s.send('vj\x1f\x13')
             s.wait('VISUAL')
             assert file.read_text() == '# number = 42\n# result = number+1\nprint("result", result)\n'
@@ -1206,7 +1231,30 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
             assert 'number = 88' in demo.read_text()
             s.send('c')
             s.wait('Нет файлов в Staged')
+            s.send('Черновой текст\x1b')
+            s.wait('Черновик · Черновой текст')
+            remote = root.parent/'remote.git'
+            git('init', '-q', '--bare', '-b', 'main', str(remote))
+            git('remote', 'add', 'origin', str(remote))
+            s.send('P')
+            s.wait('P  Push · готово')
+            assert read_git('--git-dir', str(remote), 'rev-parse', 'main') == read_git('rev-parse', 'HEAD')
+            s.send('p')
+            s.wait('p  Pull · готово')
+            s.wait('git · exit 0')
+            s.send('r')
+            s.wait('p  Pull · готово')
+            assert 'Сообщение коммита' not in s.read(.02)
+            s.send('c')
+            s.wait('Сообщение коммита')
+            s.wait('Черновой текст')
             s.send('\x1b')
+            s.send('\x1b')
+            s.send(' gP')
+            s.wait('P  Push · готово')
+            git('remote', 'remove', 'origin')
+            s.send(' gp')
+            s.wait('p  Pull · ошибка')
         elif what == 'git-explorer':
             def wait_color(name, index):
                 pattern = rb'\x1b\[38;5;%d;48;5;\d+m[^\x1b]*' % index + re.escape(name.encode())

@@ -1,5 +1,6 @@
 {
   "auto_pairs": true,
+  "surround_selection": true,
   "git_colors": {
     "staged": 78,
     "unstaged": 208,

@@ -15,6 +15,7 @@ pub enum Key {
     Ch(char),
     Ctrl(char),
     Enter,
+    ShiftEnter,
     Esc,
     Back,
     Tab,
@@ -213,6 +214,7 @@ impl Input {
         match code {
             9 if flags == 1 => return BackTab,
             9 => return Tab,
+            13 | 57414 if flags == 1 => return ShiftEnter,
             13 | 57414 => return Enter,
             27 => return Esc,
             127 => return Back,
@@ -310,6 +312,7 @@ impl Input {
                     "Z" => BackTab,
                     "1;2A" => ShiftUp,
                     "1;2B" => ShiftDown,
+                    "27;2;13~" => ShiftEnter,
                     "27;5;47~" => Ctrl('/'),
                     "H" | "1H" | "1~" => Home,
                     "F" | "1F" | "4~" => End,
@@ -460,6 +463,9 @@ mod tests {
         assert_eq!(parse("9"), Tab);
         assert_eq!(parse("27"), Esc);
         assert_eq!(parse("13"), Enter);
+        assert_eq!(parse("13;2"), ShiftEnter);
+        assert_eq!(parse("57414;2:1"), ShiftEnter);
+        assert_eq!(parse("13;2:3"), Unknown);
         assert_eq!(parse("127"), Back);
     }
 }

@@ -202,7 +202,12 @@ impl Settings {
         {
             return Err(io::Error::other("settings.json · tab_size от 1 до 8"));
         }
-        for key in ["auto_pairs", "highlight_git", "highlight_unused"] {
+        for key in [
+            "auto_pairs",
+            "surround_selection",
+            "highlight_git",
+            "highlight_unused",
+        ] {
             if data.get(key).is_some_and(|v| !v.is_boolean()) {
                 return Err(io::Error::other(format!(
                     "settings.json · {key} ожидает true или false"
@@ -342,6 +347,7 @@ impl App {
             let latest = Settings::load(&file)?;
             let mut next = latest.0.clone();
             next["highlight_git"] = json!(latest.highlight_git());
+            next["surround_selection"] = json!(latest.0["surround_selection"] != false);
             for key in ["lsp", "ruff", "tools", "git_colors", "terminal"] {
                 next[key] = latest.section(key);
             }
@@ -518,6 +524,7 @@ mod tests {
             r#"{"highlight_unused": 1}"#,
             r#"{"highlight_git": "false"}"#,
             r#"{"auto_pairs": "false"}"#,
+            r#"{"surround_selection": "false"}"#,
             r#"{"tools": {"python": ""}}"#,
             r#"{"lsp": {"enabled": "true"}}"#,
             r#"{"lsp": {"idle_timeout": -1}}"#,

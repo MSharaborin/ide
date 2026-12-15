@@ -36,6 +36,11 @@ impl File {
         }
     }
 }
+pub struct SyncStatus {
+    pub label: &'static str,
+    pub exit: Option<i32>,
+}
+
 #[derive(Default)]
 pub struct Git {
     pub branch: String,
@@ -45,6 +50,7 @@ pub struct Git {
     unstaged: Vec<usize>,
     pub changes: tree::Changes,
     pub commit_draft: String,
+    pub sync: Option<SyncStatus>,
     pub log: Log,
     pub job: Option<Job>,
     pub status_pending: bool,
@@ -173,6 +179,7 @@ impl Git {
         }
         let mut cmd = command();
         let mut kind = Kind::Git;
+        let mut sync_label = None;
         match a {
             Init if self.root.join(".git").exists() => {
                 kind = Kind::Remotes;
@@ -297,6 +304,7 @@ impl Git {
                 cmd.args(["commit", "-m", &message]);
             }
             Push => {
+                sync_label = Some("P  Push");
                 if self.upstream {
                     cmd.arg("push");
                 } else {
@@ -304,6 +312,7 @@ impl Git {
                 }
             }
             Pull => {
+                sync_label = Some("p  Pull");
                 cmd.args(["pull", "--ff-only"]);
             }
             Switch(name) => {
@@ -313,11 +322,14 @@ impl Git {
                 cmd.args(["switch", "-c", &name]);
             }
         }
+        let job = Job::spawn(&mut cmd, kind, &self.root)?;
         self.raw.clear();
+        // A background status refresh preserves both the log and its heading.
         if !matches!(kind, Kind::Status) {
-            self.log = Log::default()
+            self.log = Log::default();
+            self.sync = sync_label.map(|label| SyncStatus { label, exit: None });
         }
-        self.job = Some(Job::spawn(&mut cmd, kind, &self.root)?);
+        self.job = Some(job);
         Ok(())
     }
 }
