@@ -616,8 +616,8 @@ impl App {
             " gh" => self.git_action(Action::History(0))?,
             "gt" | "gT" => self.cycle_view(c == 'T'),
             " gc" => self.begin_commit()?,
-            " gp" => self.git_action(Action::Push)?,
-            " gP" => self.git_action(Action::Pull)?,
+            " gp" => self.git_action(Action::Pull)?,
+            " gP" => self.git_action(Action::Push)?,
             " h" => self.open_help(),
             " t" => self.open_shell(true)?,
             " T" => {
@@ -718,6 +718,20 @@ impl App {
         if self.search.is_some() {
             return self.search_key(key);
         }
+        if self.prefix == "r" {
+            self.prefix.clear();
+            if let Ch(c) = key
+                && self.focus == Focus::Editor
+                && self.view == View::File
+                && let Some(b) = self.tabs.get_mut(self.tab)
+            {
+                b.replace_char(c);
+                return Ok(());
+            }
+            if matches!(key, Esc | Ctrl('c')) {
+                return Ok(());
+            }
+        }
         if key == DoubleShift {
             self.find_tab();
             return Ok(());
@@ -734,6 +748,25 @@ impl App {
             && let Some(b) = self.tabs.get_mut(self.tab)
         {
             match key {
+                ShiftEnter => {
+                    b.split_line(self.insert);
+                    return Ok(());
+                }
+                Ch('r') if !self.insert => {
+                    self.prefix.push('r');
+                    return Ok(());
+                }
+                Ch('~') if !self.insert => {
+                    b.toggle_case();
+                    return Ok(());
+                }
+                Ch(c)
+                    if !self.insert
+                        && self.settings.0["surround_selection"] != false
+                        && b.surround_selection(c) =>
+                {
+                    return Ok(());
+                }
                 Ctrl('/') => return b.toggle_comment(),
                 Ch('J' | 'K') if !self.insert => {
                     b.move_rows(key == Ch('J'));
@@ -1157,8 +1190,8 @@ impl App {
             ))?,
             Ch('D') => self.git_action(Action::Diff(true))?,
             Ch('c') => self.begin_commit()?,
-            Ch('p') => self.git_action(Action::Push)?,
-            Ch('P') => self.git_action(Action::Pull)?,
+            Ch('p') => self.git_action(Action::Pull)?,
+            Ch('P') => self.git_action(Action::Push)?,
             Ch('b') => self.git_action(Action::Branches)?,
             Ch('B') => self.ask(Ask::Branch, "Новая ветка", vec![]),
             Ch('r') => self.git_action(Action::Status)?,

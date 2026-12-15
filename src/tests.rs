@@ -448,8 +448,15 @@ fn git_local_roundtrip() {
     assert!(app.git.diff.as_ref().unwrap().source.version == diff::Version::Index);
     action(&mut app, Action::Commit("initial".into()));
     assert!(app.git.files.is_empty());
-    action(&mut app, Action::Push);
+    app.handle(Key::Ch('P')).unwrap();
+    let sync = app.git.sync.as_ref().unwrap();
+    assert_eq!(sync.label, "P  Push");
+    assert_eq!(sync.exit, None);
+    drain(&mut app);
+    assert_eq!(app.git.sync.as_ref().unwrap().exit, Some(0));
+    assert!(app.git.upstream);
     action(&mut app, Action::Create("test".into()));
+    assert!(app.git.sync.is_none());
     assert_eq!(app.git.branch, "test");
     action(&mut app, Action::Branches);
     assert!(
@@ -468,7 +475,12 @@ fn git_local_roundtrip() {
     git(&second, &["commit", "-am", "update"]);
     git(&second, &["push"]);
     app.open(&path).unwrap();
-    action(&mut app, Action::Pull);
+    for ch in " gp".chars() {
+        press(&mut app, Key::Ch(ch));
+    }
+    let sync = app.git.sync.as_ref().unwrap();
+    assert_eq!(sync.label, "p  Pull");
+    assert_eq!(sync.exit, Some(0));
     assert_eq!(app.tabs[0].line(), "print(456)");
     app.tabs[0].insert("#");
     assert!(app.git_action(Action::Switch("test".into())).is_err());
@@ -1374,6 +1386,136 @@ fn keep_current_tab_includes_git_views() {
         assert_eq!(a.git.history.is_some(), view == View::History);
         assert_eq!(a.git.diff.is_some(), view == View::Diff);
     }
+}
+
+#[test]
+fn shift_enter_splits_at_insert_gap_or_after_normal_cursor() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("demo.py");
+    fs::write(&path, "  ёж(а)\nnext").unwrap();
+    let mut a = App::new(dir.path().into()).unwrap();
+    a.open(&path).unwrap();
+    a.tabs[0].points.insert(1);
+    a.tabs[0].go(0, 3);
+    a.handle(Key::ShiftEnter).unwrap();
+    assert_eq!(a.tabs[0].lines, ["  ёж", "(а)", "next"]);
+    assert_eq!((a.tabs[0].y, a.tabs[0].x), (1, 0));
+    assert!(!a.insert && a.tabs[0].points.contains(&2));
+    a.handle(Key::Ch('u')).unwrap();
+    assert!(a.tabs[0].points.contains(&1));
+    assert_eq!((a.tabs[0].y, a.tabs[0].x), (0, 3));
+    a.handle(Key::Ch('i')).unwrap();
+    a.handle(Key::ShiftEnter).unwrap();
+    assert_eq!(a.tabs[0].lines, ["  ё", "ж(а)", "next"]);
+    assert!(a.insert);
+}
+
+#[test]
+fn replace_waits_for_one_literal_character_and_can_cancel() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("demo.py");
+    fs::write(&path, "имя = 42\nabc.").unwrap();
+    let mut a = App::new(dir.path().into()).unwrap();
+    a.open(&path).unwrap();
+    for c in "rX".chars() {
+        a.handle(Key::Ch(c)).unwrap();
+    }
+    assert_eq!(a.tabs[0].line(), "Xмя = 42");
+    for c in "uviwr".chars() {
+        a.handle(Key::Ch(c)).unwrap();
+    }
+    a.handle(Key::Esc).unwrap();
+    assert!(!a.tabs[0].dirty() && a.tabs[0].anchor.is_some());
+    for c in "r(".chars() {
+        a.handle(Key::Ch(c)).unwrap();
+    }
+    assert_eq!(a.tabs[0].line(), "( = 42");
+    assert!(a.tabs[0].anchor.is_none());
+    a.tabs[0].undo();
+    let b = &mut a.tabs[0];
+    b.go(0, 4);
+    b.anchor = Some(Selection::Text(1, 2));
+    b.replace_char('界');
+    assert_eq!(b.lines, ["имя 界."]);
+    b.undo();
+    assert_eq!(b.lines, ["имя = 42", "abc."]);
+    b.go(0, b.len());
+    b.replace_char('a');
+    assert!(!b.dirty());
+}
+
+#[test]
+fn case_toggle_keeps_cursor_and_selection_across_repeated_presses() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("demo.rs");
+    fs::write(&path, "ёж 1\nЯß!").unwrap();
+    let mut a = App::new(dir.path().into()).unwrap();
+    a.open(&path).unwrap();
+    a.handle(Key::Ch('~')).unwrap();
+    assert_eq!(a.tabs[0].line(), "Ёж 1");
+    a.handle(Key::Ch('~')).unwrap();
+    assert_eq!(a.tabs[0].line(), "ёж 1");
+    a.tabs[0].go(0, 1);
+    a.tabs[0].anchor = Some(Selection::Text(1, 1));
+    a.handle(Key::Ch('~')).unwrap();
+    assert_eq!(a.tabs[0].lines, ["ёЖ 1", "ЯSS!"]);
+    assert_eq!(a.tabs[0].anchor, Some(Selection::Text(1, 2)));
+    a.handle(Key::Ch('~')).unwrap();
+    assert_eq!(a.tabs[0].lines, ["ёж 1", "яss!"]);
+    a.tabs[0].undo();
+    assert_eq!(a.tabs[0].lines, ["ёЖ 1", "ЯSS!"]);
+}
+
+#[test]
+fn surround_visual_word_is_one_edit_independent_of_insert_pairs() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("demo.py");
+    fs::write(&path, "x = имя()").unwrap();
+    let mut a = App::new(dir.path().into()).unwrap();
+    a.open(&path).unwrap();
+    a.settings.0["auto_pairs"] = json!(false);
+    for (open, close) in [('(', ')'), ('[', ']'), ('{', '}'), ('\'', '\''), ('"', '"')] {
+        a.tabs[0].go(0, 5);
+        for c in "viw".chars().chain([open]) {
+            a.handle(Key::Ch(c)).unwrap();
+        }
+        let expected = format!("x = {open}имя{close}()");
+        assert_eq!(a.tabs[0].line(), expected);
+        assert_eq!(a.tabs[0].x, 8);
+        assert!(a.tabs[0].anchor.is_none() && a.prefix.is_empty() && !a.insert);
+        a.handle(Key::Ch('u')).unwrap();
+        assert_eq!(a.tabs[0].line(), "x = имя()");
+        assert!(!a.tabs[0].dirty());
+        a.handle(Key::Ctrl('r')).unwrap();
+        assert_eq!(a.tabs[0].line(), expected);
+        a.tabs[0].undo();
+    }
+    a.settings.0["surround_selection"] = json!(false);
+    for c in "viw(".chars() {
+        a.handle(Key::Ch(c)).unwrap();
+    }
+    assert!(!a.tabs[0].dirty());
+}
+
+#[test]
+fn surround_reversed_multiline_text_and_whole_rows() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("demo.rs");
+    fs::write(&path, "x = первый\n\n界я;").unwrap();
+    let mut b = Buffer::load(&path).unwrap();
+    b.points.insert(2);
+    b.anchor = Some(Selection::Text(2, 1));
+    b.go(0, 4);
+    assert!(b.surround_selection('['));
+    assert_eq!(b.lines, ["x = [первый", "", "界я];"]);
+    assert_eq!((b.y, b.x), (2, 2));
+    assert!(b.points.contains(&2));
+    b.undo();
+    assert_eq!(b.lines, ["x = первый", "", "界я;"]);
+    assert_eq!((b.y, b.x), (0, 4));
+    b.anchor = Some(Selection::Lines(2));
+    assert!(b.surround_selection('{'));
+    assert_eq!(b.lines, ["{x = первый", "", "界я;}"]);
 }
 
 #[test]

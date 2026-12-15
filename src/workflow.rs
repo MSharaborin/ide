@@ -174,6 +174,9 @@ impl App {
                             self.git.start(Action::Status)?
                         }
                         Kind::Git | Kind::Commit => {
+                            if let Some(sync) = &mut self.git.sync {
+                                sync.exit = Some(code);
+                            }
                             if matches!(kind, Kind::Commit) {
                                 if code == 0 {
                                     self.git.commit_draft.clear();

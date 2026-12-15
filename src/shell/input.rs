@@ -6,7 +6,7 @@ pub(super) fn encode(key: Key, application: bool, bracketed: bool) -> Vec<u8> {
         Ch(c) => return c.to_string().into_bytes(),
         Ctrl('/') => "\x1f",
         Ctrl(c) if c.is_ascii_alphabetic() => return vec![c as u8 & 31],
-        Enter => "\r",
+        Enter | ShiftEnter => "\r",
         Back => "\x7f",
         Esc => "\x1b",
         Tab => "\t",

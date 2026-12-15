@@ -710,9 +710,11 @@ impl App {
         } else if self.panel == Some(Panel::Git) && self.focus != Focus::Panel {
             " Git · просмотр   Space g g управление   Esc закрыть"
         } else if self.insert {
-            " Ctrl+N / Ctrl+P подсказки   Ctrl+/ комментарий   Shift+Tab отступ   Esc NORMAL"
+            " Shift+Enter перенос   Ctrl+N / Ctrl+P подсказки   Ctrl+/ комментарий   Shift+Tab отступ   Esc NORMAL"
+        } else if visual && self.settings.0["surround_selection"] != false {
+            " r заменить   ~ регистр   () [] {} '' \"\" обрамить   y/Ctrl+C копировать   iw слово   d вырезать   < > отступ   Esc снять"
         } else if visual {
-            " y или Ctrl+C копировать   w/b по словам   e до конца слова   iw слово   d вырезать   < > отступ   Esc снять"
+            " r заменить   ~ регистр   y/Ctrl+C копировать   w/b/e по словам   iw слово   d вырезать   < > отступ   Esc снять"
         } else if reading_help {
             if w < 72 {
                 " ← → раздел   ↑ ↓ текст   PgUp/Dn   Esc назад"
@@ -722,7 +724,7 @@ impl App {
         } else if self.focus == Focus::Tree {
             " / поиск файла   S Source   T тесты   Space p v venv   v отметить   y копировать   p вставить   a файл   A папка   r имя   D удалить   Space h помощь"
         } else if self.panel == Some(Panel::Git) && self.focus == Focus::Panel {
-            " o редактировать  c коммит  s переключить  a stage  u unstage  i init/origin  0 все  1 Staged  2 Unstaged  3 Untracked  h история"
+            " p pull  P push  c коммит  o открыть  s переключить  a stage  u unstage  i init/origin  0 все  1 Staged  2 Unstaged  3 Untracked  h история"
         } else if self.output_focused() {
             " / поиск  n/N совпадения  v/V выделить  y копировать  gg/G начало/конец  Space r o к коду  Esc закрыть"
         } else if self.focus == Focus::Panel
@@ -819,6 +821,13 @@ impl App {
                     ),
                 )
             }
+        } else if self.prefix == "r" {
+            s.line(
+                h - 1,
+                BLUE,
+                BG,
+                " r   Нажмите символ для замены   Esc отмена",
+            );
         } else if self.prefix == " " {
             s.line(
                 h - 1,
@@ -829,7 +838,7 @@ impl App {
         } else if self.prefix == " r" {
             s.line(h - 1, BLUE, BG, " Space r   r запуск   s стоп   o OUTPUT   Тесты · a все   f файл   t под курсором   l повторить");
         } else if self.prefix == " g" {
-            s.line(h - 1, BLUE, BG, " Space g   g Git   t подсветка   h история   c коммит   p push   P pull   i init/origin");
+            s.line(h - 1, BLUE, BG, " Space g   g Git   t подсветка   h история   c коммит   p pull   P push   i init/origin");
         } else if !self.prefix.is_empty() {
             s.line(h - 1, BLUE, BG, &self.prefix.replace(' ', " Space "))
         } else if !self.message.is_empty() {
@@ -1241,7 +1250,19 @@ impl App {
                         return;
                     }
                     if !self.git.branch.is_empty() {
-                        let label = if self.git.commit_draft.is_empty() {
+                        let label = if let Some(sync) = &self.git.sync {
+                            let status = match sync.exit {
+                                None => "выполняется…".into(),
+                                Some(0) => "готово".into(),
+                                Some(code) => format!("ошибка ({code})"),
+                            };
+                            let commit = if self.git.commit_draft.is_empty() {
+                                "Коммит"
+                            } else {
+                                "Черновик"
+                            };
+                            format!("{} · {status}    c  {commit}", sync.label)
+                        } else if self.git.commit_draft.is_empty() {
                             "c  Сообщение коммита".into()
                         } else {
                             format!(
