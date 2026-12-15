@@ -18,6 +18,14 @@ fn expand(root: &Path, path: &str) -> PathBuf {
     root.join(path)
 }
 
+pub(crate) fn project_path<'a>(root: &Path, path: &'a Path) -> &'a Path {
+    if path == root {
+        Path::new(".")
+    } else {
+        path.strip_prefix(root).unwrap_or(path)
+    }
+}
+
 fn interpreter(dir: &Path) -> PathBuf {
     let bin = dir.join("bin/python");
     if bin.is_file() {
@@ -34,16 +42,22 @@ fn valid(dir: &Path) -> bool {
 }
 
 impl Settings {
-    fn project(&self, root: &Path) -> &Value {
-        &self.0["projects"][root.to_string_lossy().as_ref()]
+    fn project_value(&self, root: &Path, key: &str) -> &Value {
+        self.1
+            .as_ref()
+            .filter(|(dir, _)| dir == root)
+            .and_then(|(_, data)| data.get(key))
+            .unwrap_or_else(|| &self.0["projects"][root.to_string_lossy().as_ref()][key])
     }
 
     pub fn venv(&self, root: &Path) -> Option<PathBuf> {
-        self.project(root)["venv"].as_str().map(|p| expand(root, p))
+        self.project_value(root, "venv")
+            .as_str()
+            .map(|p| expand(root, p))
     }
 
     pub fn sources(&self, root: &Path) -> Vec<PathBuf> {
-        self.project(root)["source_roots"]
+        self.project_value(root, "source_roots")
             .as_array()
             .into_iter()
             .flatten()
@@ -152,9 +166,8 @@ impl App {
             }
             Some(dir.canonicalize()?)
         };
-        self.change_settings(|data| {
-            data["projects"][root.to_string_lossy().as_ref()]["venv"] = json!(selected);
-        })?;
+        let selected = selected.as_deref().map(|path| project_path(&root, path));
+        self.change_project_config("venv", json!(selected))?;
         self.message = format!("Python · {}", self.settings.python(&root).display());
         Ok(())
     }
@@ -179,19 +192,8 @@ impl App {
         } else {
             paths.retain(|p| p != &dir);
         }
-        let relative: Vec<_> = paths
-            .iter()
-            .map(|p| {
-                if p == &root {
-                    Path::new(".")
-                } else {
-                    p.strip_prefix(&root).unwrap_or(p)
-                }
-            })
-            .collect();
-        self.change_settings(|data| {
-            data["projects"][root.to_string_lossy().as_ref()]["source_roots"] = json!(relative);
-        })?;
+        let relative: Vec<_> = paths.iter().map(|p| project_path(&root, p)).collect();
+        self.change_project_config("source_roots", json!(relative))?;
         self.message = format!(
             "{} · {}",
             if add {

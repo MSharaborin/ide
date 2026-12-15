@@ -156,7 +156,10 @@ impl App {
         self.save_session()?;
         next.load_session();
         next.size = self.size;
-        next.settings = std::mem::take(&mut self.settings);
+        next.settings.0 = std::mem::take(&mut self.settings.0);
+        if let Err(e) = next.reload_project_config() {
+            next.message = e.to_string();
+        }
         next.tree.clipboard = std::mem::take(&mut self.tree.clipboard);
         next.remember_project();
         *self = next;

@@ -19,7 +19,9 @@ pub fn children(dir: &Path) -> io::Result<Vec<(PathBuf, bool)>> {
         let ent = ent?;
         if matches!(
             ent.file_name().to_str(),
-            Some(".git" | "target" | ".venv" | "node_modules" | "__pycache__" | ".DS_Store")
+            Some(
+                ".git" | ".ide" | "target" | ".venv" | "node_modules" | "__pycache__" | ".DS_Store"
+            )
         ) {
             continue;
         }

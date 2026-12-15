@@ -10,6 +10,7 @@ mod git;
 mod help;
 mod log_selection;
 mod lsp;
+mod project_config;
 mod projects;
 mod python;
 mod resize;

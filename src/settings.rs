@@ -20,7 +20,8 @@ static DEFAULTS: LazyLock<Value> = LazyLock::new(|| {
     serde_json::from_str(include_str!("../settings.json")).expect("settings.json")
 });
 
-pub struct Settings(pub Value);
+// Only the first field belongs to global settings.json.
+pub struct Settings(pub Value, pub(crate) Option<(PathBuf, Value)>);
 
 pub fn install_ty() -> io::Result<()> {
     use std::process::Command;
@@ -80,7 +81,7 @@ fn with_defaults(value: &mut Value, defaults: &Value) {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self(DEFAULTS.clone())
+        Self(DEFAULTS.clone(), None)
     }
 }
 
@@ -213,7 +214,7 @@ impl Settings {
                 }
             }
         }
-        Ok(Self(data))
+        Ok(Self(data, None))
     }
 
     fn load(file: &Path) -> io::Result<Self> {
@@ -289,6 +290,7 @@ impl App {
     pub fn reload_settings(&mut self) -> io::Result<()> {
         let file = path()?;
         self.apply_settings(Settings::load(&file)?);
+        self.reload_project_config()?;
         self.lsp.retry();
         self.update_settings_tab(&file)?;
         self.message = format!("Настройки загружены · {}", file.display());
@@ -307,7 +309,7 @@ impl App {
                 next[key] = latest.section(key);
             }
             if next != latest.0 {
-                Settings(next).write(&file, false)?;
+                Settings(next, None).write(&file, false)?;
                 self.reload_settings()?;
             }
         }
@@ -317,7 +319,7 @@ impl App {
         Ok(())
     }
 
-    fn update_settings_tab(&mut self, file: &Path) -> io::Result<()> {
+    pub(crate) fn update_settings_tab(&mut self, file: &Path) -> io::Result<()> {
         if let Some(b) = self.tabs.iter_mut().find(|b| b.path == file && !b.dirty()) {
             let mut next = Buffer::load(file)?;
             next.go(b.y, b.x);
@@ -327,6 +329,9 @@ impl App {
     }
 
     pub fn save_buffer(&mut self, index: usize) -> io::Result<()> {
+        if self.tabs[index].dirty() && self.save_project_config(index)? {
+            return Ok(());
+        }
         let b = &mut self.tabs[index];
         if b.dirty() && path().is_ok_and(|p| p == b.path) {
             let settings = Settings::parse(&b.lines.join("\n"))?;
@@ -362,7 +367,8 @@ impl App {
         self.update_settings_tab(&file)
     }
 
-    fn apply_settings(&mut self, next: Settings) {
+    fn apply_settings(&mut self, mut next: Settings) {
+        next.1 = self.settings.1.take();
         let old = &self.settings.0;
         let reset_ruff =
             old["ruff"] != next.0["ruff"] || self.settings.tool("ruff") != next.tool("ruff");

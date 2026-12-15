@@ -104,6 +104,82 @@ fn configure(dir: &Path) {
         git(dir, &["config", "--local", name, value]);
     }
 }
+
+#[test]
+fn private_project_before_git_init_and_explicit_shared_roots() {
+    let temp = tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    fs::create_dir(root.join("src")).unwrap();
+    let mut app = App::new(root.clone()).unwrap();
+    app.toggle_source(false).unwrap();
+    fs::create_dir_all(root.join(".venv/bin")).unwrap();
+    std::os::unix::fs::symlink("/bin/sh", root.join(".venv/bin/python")).unwrap();
+    app.set_venv(".venv").unwrap();
+    let local = fs::read(root.join(".ide/project.json")).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&local).unwrap(),
+        json!({"source_roots":["src"],"venv":".venv"})
+    );
+    git(&root, &["init", "-b", "main"]);
+    git(&root, &["add", "."]);
+    assert!(git(&root, &["ls-files", "--", ".ide"]).is_empty());
+    app.share_project_config().unwrap();
+    drain(&mut app);
+    assert_eq!(
+        git(&root, &["status", "--porcelain", "-uall", "--", ".ide"]),
+        "?? .ide/shared.json"
+    );
+    git(&root, &["add", "."]);
+    assert_eq!(git(&root, &["ls-files", "--", ".ide"]), ".ide/shared.json");
+    let shared = fs::read(root.join(".ide/shared.json")).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&shared).unwrap(),
+        json!({"source_roots":["src"]})
+    );
+
+    let copy = tempdir().unwrap();
+    let other = copy.path();
+    fs::create_dir(other.join(".ide")).unwrap();
+    fs::write(other.join(".ide/shared.json"), &shared).unwrap();
+    let mut teammate = App::new(other.into()).unwrap();
+    teammate.reload_project_config().unwrap();
+    assert_eq!(teammate.settings.sources(other), [other.join("src")]);
+    assert!(teammate.settings.venv(other).is_none());
+    assert!(!other.join(".ide/project.json").exists());
+    teammate.toggle_source(true).unwrap();
+    assert_eq!(
+        teammate.settings.sources(other),
+        [other.join("src"), other.into()]
+    );
+    assert_eq!(fs::read(other.join(".ide/shared.json")).unwrap(), shared);
+
+    git(&root, &["add", "-f", ".ide/project.json"]);
+    assert!(app.toggle_source(true).is_err());
+    assert_eq!(fs::read(root.join(".ide/project.json")).unwrap(), local);
+}
+
+#[test]
+fn project_editor_validates_before_saving_and_keeps_unsaved_changes() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let mut app = App::new(root.into()).unwrap();
+    app.open_project_config().unwrap();
+    let file = root.join(".ide/project.json");
+    let before = fs::read(&file).unwrap();
+    app.tabs[0].insert("!");
+    assert!(app.toggle_source(true).is_err());
+    assert!(app.save_buffer(0).is_err());
+    assert_eq!(fs::read(&file).unwrap(), before);
+    app.tabs[0].undo();
+    app.toggle_source(true).unwrap();
+    assert_eq!(app.settings.sources(root), [root.to_owned()]);
+    assert!(app.tabs[0].lines.join("\n").contains("source_roots"));
+    app.change_project_config("source_roots", json!(["../outside"]))
+        .unwrap();
+    assert!(app.share_project_config().is_err());
+    assert!(!root.join(".ide/shared.json").exists());
+}
+
 fn drain(a: &mut App) {
     let start = Instant::now();
     while a.git.job.is_some() || a.job.is_some() {
@@ -599,12 +675,24 @@ fn history_opens_commit_files_as_read_only_diff() {
             a.git.history.as_ref().unwrap().files.as_ref().unwrap(),
             &[path.file_name().unwrap()]
         );
+        press(&mut a, Key::Ch('o'));
+        assert!(a.view == View::File);
+        assert_eq!(a.tabs.len(), 1);
+        assert_eq!(a.tabs[0].line(), "replacement");
+        a.tabs[0].insert("draft ");
+        a.cycle_view(false);
         press(&mut a, Key::Enter);
         let d = a.git.diff.as_ref().unwrap();
         assert!(!d.writable);
         assert!(d.rows.len() > 20);
         assert!(a.apply_hunk(true).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "replacement");
+        press(&mut a, Key::Ch('o'));
+        assert!(a.view == View::File);
+        assert_eq!(a.tabs.len(), 1);
+        assert_eq!(a.tabs[0].line(), "draft replacement");
+        a.tabs[0].undo();
+        a.cycle_view(true);
         press(&mut a, Key::Esc);
         assert!(a.view == View::History);
         press(&mut a, Key::Esc);
@@ -1375,6 +1463,12 @@ fn git_tree_routes_partial_changes_and_tracks_staging_by_path() {
     assert_eq!(a.git.selected().unwrap().1.path, Path::new(file));
     press(&mut a, Enter);
     assert!(a.git.diff.as_ref().unwrap().source.version == diff::Version::Index);
+    press(&mut a, Ch('o'));
+    assert!(a.view == View::File);
+    assert_eq!(a.tabs[a.tab].line(), "work");
+    press(&mut a, Ch('g'));
+    press(&mut a, Ch('t'));
+    assert!(a.view == View::Diff);
     press(&mut a, Esc);
     press(&mut a, Ch('2'));
     assert_eq!(a.git.changes.rows.len(), 2);

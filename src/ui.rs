@@ -679,16 +679,16 @@ impl App {
         } else if self.focus == Focus::Tree {
             " / поиск файла   S Source   Space p v venv   v отметить   y копировать   p вставить   a файл   A папка   r имя   D удалить   Space h помощь"
         } else if self.panel == Some(Panel::Git) && self.focus == Focus::Panel {
-            " c коммит  s переключить  a stage  u unstage  i init/origin  0 все  1 Staged  2 Unstaged  3 Untracked  h история  Space h помощь"
+            " o редактировать  c коммит  s переключить  a stage  u unstage  i init/origin  0 все  1 Staged  2 Unstaged  3 Untracked  h история"
         } else if self.focus == Focus::Panel
             && (self.panel == Some(Panel::Output)
                 || (self.panel == Some(Panel::Debug) && !self.debug.paused))
         {
             " Выделите мышью для копирования   PgUp/PgDn прокрутка   Esc закрыть"
         } else if self.view == View::Diff {
-            " [ ] фрагменты   ↑ ↓ строки   ← → сдвиг   r обновить   Esc назад"
+            " o редактировать   [ ] фрагменты   ↑ ↓ строки   ← → сдвиг   r обновить   Esc назад"
         } else if self.view == View::History {
-            " Enter открыть   ↑ ↓ выбор   [ ] страницы   r обновить   Esc назад"
+            " Enter открыть   o редактировать файл   ↑ ↓ выбор   [ ] страницы   r обновить   Esc назад"
         } else if self.debug.in_history() {
             " ИСТОРИЯ · Space d l к текущей паузе   Shift+F10 / F10 шаги   Shift+F8 / F8 точки"
         } else if self.panel == Some(Panel::Debug) && self.debug.paused {

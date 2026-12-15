@@ -111,6 +111,12 @@ impl App {
         if s == "restart" {
             return self.request_restart(false);
         }
+        if s == "project" {
+            return self.open_project_config();
+        }
+        if s == "project-share" {
+            return self.share_project_config();
+        }
         if s == "venv" {
             self.choose_venv();
             return Ok(());
@@ -1080,7 +1086,7 @@ impl App {
             Ch('r') => self.git_action(Action::Status)?,
             Ch('o') => {
                 if let Some((_, f)) = self.git.selected() {
-                    self.open(&self.git.root.join(&f.path))?
+                    self.edit_git_file(f.path.clone())?
                 }
             }
             _ => (),

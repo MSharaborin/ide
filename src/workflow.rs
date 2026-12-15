@@ -286,6 +286,9 @@ impl App {
             }
         });
         self.tab = self.tab.min(self.tabs.len().saturating_sub(1));
+        if let Err(e) = self.reload_project_config() {
+            self.message = e.to_string();
+        }
         Ok(())
     }
     pub fn launch(&mut self, debug: bool) -> io::Result<()> {

@@ -160,6 +160,16 @@ impl App {
         self.prefix.clear();
         self.editor_focus();
     }
+    pub fn edit_git_file(&mut self, relative: PathBuf) -> io::Result<()> {
+        let path = self.git.root.join(&relative);
+        if !path.is_file() {
+            return Err(io::Error::other(format!(
+                "Нет файла в рабочей копии · {}",
+                relative.display()
+            )));
+        }
+        self.open(&path)
+    }
     pub fn close_review(&mut self) {
         let mut return_to_history = false;
         if self.view == View::Diff {
@@ -224,6 +234,10 @@ impl App {
             other => other,
         };
         match key {
+            Ch('o') => {
+                let path = d.source.path.clone();
+                self.edit_git_file(path)?;
+            }
             Ch('a' | 's' | 'u') if d.writable => {
                 if key == Ch('u') && d.source.version != Version::Index
                     || key == Ch('a') && d.source.version == Version::Index
@@ -300,6 +314,16 @@ impl App {
             other => other,
         };
         match key {
+            Ch('o') => {
+                if let Some(path) = h
+                    .files
+                    .as_ref()
+                    .and_then(|files| files.get(h.file))
+                    .cloned()
+                {
+                    self.edit_git_file(path)?;
+                }
+            }
             Back | Left | Esc if h.files.is_some() => h.files = None,
             Back | Esc => self.close_review(),
             Ch('r') => self.git.start(Action::History(0))?,
