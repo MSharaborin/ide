@@ -66,6 +66,11 @@ impl App {
         if self.panel == Some(Panel::Help)
             && let Some((panel, focus, scroll)) = self.help.previous.take()
         {
+            if panel == Some(Panel::Terminal) && self.shell.is_none() {
+                self.panel = None;
+                self.editor_focus();
+                return;
+            }
             self.panel = panel;
             self.panel_scroll = scroll;
             self.focus = focus;

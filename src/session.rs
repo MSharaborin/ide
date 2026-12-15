@@ -111,6 +111,9 @@ impl App {
             }
             self.save_all()?;
         }
+        if self.confirm_shell(shell::Action::Restart) {
+            return Ok(());
+        }
         self.save_session()?;
         self.restart = Some(executable);
         self.exit = true;

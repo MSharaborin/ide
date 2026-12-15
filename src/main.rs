@@ -1,5 +1,6 @@
 mod actions;
 mod analysis;
+mod clipboard;
 mod completion;
 mod debug;
 mod definition;
@@ -20,6 +21,7 @@ mod runner;
 mod search;
 mod session;
 mod settings;
+mod shell;
 mod substitute;
 mod syntax;
 mod terminal;
@@ -52,8 +54,10 @@ enum Panel {
     Debug,
     Git,
     Help,
+    Terminal,
 }
 enum Ask {
+    Shell(shell::Action),
     Command,
     OutputSearch,
     Replace(substitute::Plan),
@@ -112,6 +116,7 @@ struct App {
     tree: Tree,
     tree_visible: bool,
     tabs: Vec<Buffer>,
+    last_disk_poll: std::time::Instant,
     view: View,
     tab: usize,
     focus: Focus,
@@ -129,6 +134,7 @@ struct App {
     git: Git,
     log: Log,
     job: Option<Job>,
+    shell: Option<shell::Shell>,
     test_runs: test_run::Runs,
     debug: Debugger,
     raw: Vec<u8>,
@@ -144,7 +150,7 @@ struct App {
     lsp: lsp::Manager,
     ruff: ruff::Checker,
     jumps: Vec<definition::Position>,
-    drag_line: Option<usize>,
+    editor_drag: Option<(usize, usize)>,
     completion: Option<completion::Completion>,
 }
 impl App {
@@ -157,6 +163,7 @@ impl App {
             tree: Tree::new(dir.clone())?,
             tree_visible: true,
             tabs: vec![],
+            last_disk_poll: std::time::Instant::now(),
             view: View::File,
             tab: 0,
             focus: Focus::Tree,
@@ -174,6 +181,7 @@ impl App {
             git,
             log: Log::default(),
             job: None,
+            shell: None,
             test_runs: Default::default(),
             debug: Debugger::default(),
             raw: vec![],
@@ -189,13 +197,13 @@ impl App {
             lsp: Default::default(),
             ruff: Default::default(),
             jumps: vec![],
-            drag_line: None,
+            editor_drag: None,
             completion: None,
         })
     }
     fn open(&mut self, path: &Path) -> io::Result<()> {
         self.completion = None;
-        self.drag_line = None;
+        self.editor_drag = None;
         if let Some(b) = self.tabs.get_mut(self.tab) {
             b.anchor = None;
         }
@@ -270,11 +278,12 @@ impl App {
             } else {
                 120
             };
-            if let Some(key) = input.key(timeout)?
+            if let Some(key) = input.key(timeout, self.shell.as_ref().map(shell::Shell::poll_fd))?
                 && key != Key::Unknown
                 && (self.resize.is_some()
-                    || self.drag_line.is_some()
+                    || self.editor_drag.is_some()
                     || self.dragging_log()
+                    || self.shell.as_ref().is_some_and(shell::Shell::dragging)
                     || !matches!(key, Key::Release(..) | Key::Mouse(_, _, 32..=63)))
             {
                 self.message.clear();
@@ -318,6 +327,8 @@ fn main() -> io::Result<()> {
         app.open(&path)?;
     }
     app.remember_project();
+    app.size = term.size();
+    app.auto_shell();
     let result = app.run(&term);
     drop(term);
     if let Some(executable) = app.restart.take() {

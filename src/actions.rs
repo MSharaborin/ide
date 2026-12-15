@@ -24,7 +24,9 @@ impl App {
             return;
         }
         if all || self.tabs.is_empty() {
-            self.exit = true;
+            if !self.confirm_shell(shell::Action::Quit) {
+                self.exit = true;
+            }
             return;
         }
         self.tabs.remove(self.tab);
@@ -104,6 +106,13 @@ impl App {
             } else {
                 self.message = self.language_status();
             }
+            return Ok(());
+        }
+        if s == "term" {
+            return self.open_shell(true);
+        }
+        if s == "term-close" {
+            self.confirm_shell(shell::Action::Stop);
             return Ok(());
         }
         if s == "restart" {
@@ -233,6 +242,14 @@ impl App {
 
     fn prompt_key(&mut self, key: Key) -> io::Result<()> {
         let mut p = self.prompt.take().unwrap();
+        if let Ask::Shell(action) = p.ask {
+            if matches!(key, Ch('y' | 'Y' | 'д' | 'Д'))
+                || matches!(key,Mouse(x,y,0) if y+1==self.size.1 && x>=self.size.0.saturating_sub(14) && x<self.size.0.saturating_sub(7))
+            {
+                self.finish_shell_action(action)?;
+            }
+            return Ok(());
+        }
         if matches!(p.ask, Ask::Commit) {
             return self.commit_key(p, key);
         }
@@ -602,44 +619,57 @@ impl App {
             " gp" => self.git_action(Action::Push)?,
             " gP" => self.git_action(Action::Pull)?,
             " h" => self.open_help(),
-            " t" => {
-                if self.panel == Some(Panel::Output) {
-                    self.panel = None;
-                    self.editor_focus()
-                } else {
-                    self.panel(Panel::Output, true)
-                }
+            " t" => self.open_shell(true)?,
+            " T" => {
+                self.confirm_shell(shell::Action::Stop);
             }
             "dd" | "yy" | "gg" if !self.tabs.is_empty() => {
                 let b = &mut self.tabs[self.tab];
                 match seq.as_str() {
                     "gg" => b.go(0, 0),
-                    _ => self.register = Some(b.take_selection(c == 'd')),
+                    "dd" => self.register = Some(b.take_selection(true)),
+                    _ => {
+                        let register = b.take_selection(false);
+                        self.copy_editor(register);
+                    }
                 }
             }
             _ => self.message = "Space h · список команд".into(),
         }
         Ok(())
     }
+
+    fn copy_editor(&mut self, register: editor::Register) {
+        let (editor::Register::Text(text) | editor::Register::Lines(text)) = &register;
+        self.message = match clipboard::copy(text) {
+            Ok(()) => "Скопировано в буфер обмена".into(),
+            Err(e) => {
+                format!("Не удалось скопировать в macOS · {e} · В IDE доступна вставка через p")
+            }
+        };
+        self.register = Some(register);
+    }
+
     pub fn handle(&mut self, key: Key) -> io::Result<()> {
         // A late Git response must not steal focus after the user starts working.
         self.restoring.active = None;
         if self.dragging_log() && self.log_mouse(&key)? {
             return Ok(());
         }
-        if let Some(start) = self.drag_line.take()
+        if let Some(start) = self.editor_drag.take()
             && let Mouse(x, y, 32) | Release(x, y) = key
         {
             let (side, bottom) = self.layout();
             if let Some(b) = self.tabs.get_mut(self.tab) {
                 let row = (b.top + y.clamp(2, bottom.saturating_sub(1).max(2)) - 2)
                     .min(b.lines.len() - 1);
-                if row != start || b.anchor.is_some() {
-                    b.anchor = Some(Selection::Lines(start));
-                    b.click(row, b.left + x.saturating_sub(side + 8));
-                }
+                b.click(row, b.left + x.saturating_sub(side + 8));
+                b.anchor = ((b.y, b.x) != start).then_some(Selection::Text(start.0, start.1));
                 if matches!(key, Mouse(..)) {
-                    self.drag_line = Some(start);
+                    self.editor_drag = Some(start);
+                } else if b.anchor.is_some() {
+                    let register = b.selected_register();
+                    self.copy_editor(register);
                 }
             }
             return Ok(());
@@ -659,6 +689,14 @@ impl App {
         }
         if self.menu.is_some() {
             return self.menu_key(key);
+        }
+        if self.search.is_none() {
+            if self.shell_mouse(&key)? {
+                return Ok(());
+            }
+            if self.shell_focused() {
+                return self.shell_key(key);
+            }
         }
         if matches!(key, Function(_) | ShiftFunction(_)) && self.search.is_none() {
             self.prefix.clear();
@@ -729,15 +767,20 @@ impl App {
                     self.prefix.push('i');
                     return Ok(());
                 }
-                Ch('y' | 'd' | 'x') | Delete if b.anchor.is_some() => {
-                    self.register = Some(b.take_selection(key != Ch('y')));
+                Ch('y') | Ctrl('c') if b.anchor.is_some() => {
+                    let register = b.take_selection(false);
+                    self.copy_editor(register);
+                    return Ok(());
+                }
+                Ch('d' | 'x') | Delete if b.anchor.is_some() => {
+                    self.register = Some(b.take_selection(true));
                     return Ok(());
                 }
                 Ch(c @ ('<' | '>')) if !self.insert && b.anchor.is_some() => {
                     b.indent(self.settings.tab_size(), c == '<');
                     return Ok(());
                 }
-                Esc | Ctrl('c') if b.anchor.is_some() => {
+                Esc if b.anchor.is_some() => {
                     b.anchor = None;
                     return Ok(());
                 }
@@ -1049,6 +1092,12 @@ impl App {
         }
     }
     pub fn scroll(&mut self, n: isize) {
+        if self.panel == Some(Panel::Terminal) {
+            if let Some(sh) = &mut self.shell {
+                sh.scroll(n);
+            }
+            return;
+        }
         if self.panel == Some(Panel::Output) {
             self.log.output.resume();
         }

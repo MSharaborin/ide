@@ -21,6 +21,7 @@ impl Divider {
             Bottom(Panel::Output) => "output_height",
             Bottom(Panel::Git) => "git_height",
             Bottom(Panel::Debug) => "debug_height",
+            Bottom(Panel::Terminal) => "terminal_height",
             Bottom(Panel::Help) => "help_height",
         }
     }
@@ -32,6 +33,7 @@ impl Divider {
             Diff => (20, w / 2, w - 20),
             Files => (14, w / 3, w - 14),
             Variables => (12, w / 2, w - 12),
+            Bottom(Panel::Terminal) => (4, 15, h - 6),
             Bottom(Panel::Help) => (4, h - 5, h - 5),
             Bottom(Panel::Output) => (4, h / 3, h - 6),
             Bottom(_) => (4, h - h / 2 - 2, h - 6),
@@ -80,17 +82,55 @@ impl App {
         }
     }
 
-    pub fn grip_start(&self) -> usize {
-        if self.panel == Some(Panel::Git) {
-            if self.size.0 >= 60 { 52 } else { 42 }
+    // Geometry is shared by drawing, hit-testing and dragging the divider.
+    pub fn panel_tabs(&self) -> Vec<(Option<Panel>, &'static str, usize)> {
+        use Panel::*;
+        let git = self.panel == Some(Git);
+        let narrow = self.size.0 < if git { 70 } else { 60 };
+        let mut tabs = if narrow {
+            vec![
+                (Some(Output), " OUT", 6),
+                (Some(Debug), " DBG", 6),
+                (Some(Git), " GIT", 6),
+            ]
         } else {
-            40
+            vec![
+                (Some(Output), " OUTPUT", 10),
+                (Some(Debug), " DEBUG", 10),
+                (Some(Git), " GIT", 10),
+            ]
+        };
+        if git {
+            tabs.push(if narrow {
+                (None, " h", 4)
+            } else {
+                (None, " История h ", 12)
+            });
         }
+        if narrow {
+            tabs.extend([(Some(Help), " HELP", 6), (Some(Terminal), " TERM", 7)]);
+        } else {
+            tabs.extend([(Some(Help), " HELP", 10), (Some(Terminal), " TERMINAL", 10)]);
+        }
+        tabs
+    }
+
+    pub fn grip_start(&self) -> usize {
+        self.panel_tabs().iter().map(|t| t.2).sum()
+    }
+    pub fn grip_end(&self) -> usize {
+        self.size
+            .0
+            .saturating_sub(if self.panel == Some(Panel::Terminal) {
+                9
+            } else {
+                4
+            })
     }
 
     pub fn divider_at(&self, x: usize, y: usize) -> Option<Divider> {
         let (_, bottom) = self.layout();
-        let d = if y == bottom && x >= self.grip_start() && x < self.size.0 - 4 {
+        let d = if y == bottom && x >= self.grip_start() && x < self.grip_end() {
             return self.panel.map(Bottom);
         } else if y > bottom && y < self.size.1 - 2 {
             self.inner_divider()?

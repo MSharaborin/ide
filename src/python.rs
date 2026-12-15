@@ -83,6 +83,15 @@ impl Settings {
     }
 
     pub fn python_env(&self, root: &Path) -> io::Result<BTreeMap<String, String>> {
+        self.environment(root, true, true)
+    }
+
+    pub fn environment(
+        &self,
+        root: &Path,
+        venv: bool,
+        sources: bool,
+    ) -> io::Result<BTreeMap<String, String>> {
         let mut vars = BTreeMap::new();
         let mut prepend = |name: &str, mut paths: Vec<PathBuf>| -> io::Result<()> {
             if !paths.is_empty() {
@@ -94,7 +103,12 @@ impl Settings {
             }
             Ok(())
         };
-        prepend("PYTHONPATH", self.sources(root))?;
+        if sources {
+            prepend("PYTHONPATH", self.sources(root))?;
+        }
+        if !venv {
+            return Ok(vars);
+        }
         let dir = self.venv(root).or_else(|| {
             let v = root.join(".venv");
             (self.tool("python").is_none() && v.join("bin/python").is_file()).then_some(v)

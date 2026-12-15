@@ -34,6 +34,92 @@ fn unicode_history_and_disk_conflict() {
     assert!(b.save().is_err());
     assert_eq!(fs::read_to_string(path).unwrap(), "external changes");
 }
+
+#[test]
+fn disk_refresh_preserves_view_and_clamps_shorter_files() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("demo.py");
+    fs::write(&path, "old\nabc\nlong line").unwrap();
+    let mut b = Buffer::load(&path).unwrap();
+    b.go(2, 6);
+    b.top = 1;
+    b.left = 2;
+    b.points.extend([0, 2]);
+    b.query = Some(regex::Regex::new("abc").unwrap());
+    b.anchor = Some(Selection::Text(2, 2));
+    let before = b.changed;
+    assert!(!b.poll_disk());
+    let temp = dir.path().join("replacement");
+    fs::write(&temp, "new\nabc\nlong line").unwrap();
+    fs::rename(temp, &path).unwrap();
+    assert!(b.poll_disk());
+    assert_ne!(before, b.changed);
+    assert_eq!(b.lines[0], "new");
+    assert_eq!((b.y, b.x, b.top, b.left), (2, 6, 1, 2));
+    assert!(b.anchor.is_none());
+    assert!(b.query.is_some());
+    assert!(!b.dirty());
+    fs::write(&path, "я").unwrap();
+    assert!(b.poll_disk());
+    assert_eq!((b.y, b.x, b.top, b.left), (0, 1, 0, 1));
+    assert_eq!(b.points.into_iter().collect::<Vec<_>>(), [0]);
+}
+
+#[test]
+fn disk_refresh_waits_for_local_undo_and_ignores_own_saves() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("a.txt");
+    fs::write(&path, "one").unwrap();
+    let mut b = Buffer::load(&path).unwrap();
+    b.insert("local ");
+    b.save().unwrap();
+    assert!(!b.poll_disk());
+    b.undo();
+    assert_eq!(b.line(), "one");
+    assert!(b.dirty());
+    fs::write(&path, "agent").unwrap();
+    assert!(b.poll_disk());
+    assert!(!b.poll_disk());
+    assert!(b.disk_warning().is_some());
+    assert!(b.save().is_err());
+    assert_eq!(b.line(), "one");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "agent");
+    b.redo();
+    assert!(!b.dirty());
+    assert!(b.poll_disk());
+    assert_eq!(b.line(), "agent");
+    assert!(b.disk_warning().is_none());
+    fs::write(&path, b"binary\0").unwrap();
+    assert!(b.poll_disk());
+    assert!(b.disk_warning().is_some());
+    assert_eq!(b.line(), "agent");
+    fs::write(&path, "fixed\r\n").unwrap();
+    assert!(b.poll_disk());
+    assert!(b.disk_warning().is_none());
+    b.go(0, 0);
+    b.insert("ok ");
+    b.save().unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "ok fixed\r\n");
+}
+
+#[test]
+fn disk_refresh_keeps_project_replacement_preview_consistent() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("a.txt");
+    fs::write(&path, "old").unwrap();
+    let mut a = App::new(dir.path().into()).unwrap();
+    a.open(&path).unwrap();
+    a.substitution("old/new/p").unwrap();
+    fs::write(&path, "old from agent").unwrap();
+    a.last_disk_poll = Instant::now() - Duration::from_secs(1);
+    a.tick().unwrap();
+    assert_eq!(a.tabs[0].line(), "old");
+    assert!(a.handle(Key::Ch('y')).is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "old from agent");
+    a.tick().unwrap();
+    assert_eq!(a.tabs[0].line(), "old from agent");
+}
+
 #[test]
 fn bounded_output() {
     let mut l = Log::default();

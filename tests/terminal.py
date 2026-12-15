@@ -92,7 +92,7 @@ class Session:
 def test(root, what):
     settings = root.parent / '.config/ide/settings.json'
     # Measure the standalone editor and exercise the built-in analysis in isolation.
-    if what in ('memory', 'code-tools', 'test-python', 'test-rust'):
+    if what in ('memory', 'shell', 'code-tools', 'external-edit', 'test-python', 'test-rust'):
         settings.parent.mkdir(parents=True)
         settings.write_text(json.dumps({'lsp': {'enabled': False}, 'ruff': {'on_save': False}}))
     if what == 'settings':
@@ -193,7 +193,7 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
         env = root.parent / 'test-env'
         subprocess.run([sys.executable, '-m', 'venv', '--system-site-packages', '--without-pip', env], check=True)
         (root/'tests').mkdir()
-        (root/'tests/test_default.py').write_text('def test_default(): pass\n')
+        (root/'tests/test_default.py').write_text('def test_default(): print("default value", 42)\n')
         folder = root/'other tests'
         folder.mkdir()
         (root/'src/fixture_module.py').write_text('VALUE = 42\n')
@@ -203,6 +203,7 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
             '    @pytest.mark.parametrize("i", [1, 2])\n'
             '    def test_selected(self, i):\n'
             '        assert VALUE == 42\n'
+            '        print("значение", VALUE + i)\n'
             '        assert os.path.samefile(sys.prefix, os.environ["VIRTUAL_ENV"])\n'
             '    def test_other(self): pass\n')
         (folder/'test_two.py').write_text('def test_extra(): pass\n')
@@ -210,29 +211,127 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
         with (root/'Cargo.toml').open('a') as manifest:
             manifest.write('\n[[test]]\nname="custom_suite"\npath="qa/custom.rs"\n')
         (root/'qa').mkdir()
-        (root/'qa/custom.rs').write_text('#[test] fn custom_test() {}\n')
+        (root/'qa/custom.rs').write_text('#[test] fn custom_test() { println!("custom {}", 42); }\n')
         (root/'tests').mkdir()
         (root/'tests/first.rs').write_text(
-            'mod a {\n    #[test]\n    fn same() {\n        assert!(true);\n    }\n}\n'
+            'mod a {\n    #[test]\n    fn same() {\n        println!("rust value {}", 42);\n    }\n}\n'
             'mod b { #[test] fn same() {} }\n')
         (root/'tests/second.rs').write_text('#[test] fn extra() {}\n')
         (root/'src/main.rs').write_text('mod unit;\nfn main() {}\n')
         (root/'src/unit.rs').write_text(
             '#[cfg(test)]\nmod nested {\n    #[test]\n    fn one() {}\n    #[test] fn two() {}\n}\n')
+    # All editor sessions can copy. Keep the system clipboard untouched.
+    clipboard = root.parent / 'clipboard'
+    pbcopy = root.parent / 'pbcopy'
+    pbcopy.write_text('#!/bin/sh\ncat > "$TEST_CLIPBOARD"\n')
+    pbcopy.chmod(0o755)
+    extra_env.update(PATH=f'{root.parent}:{os.environ["PATH"]}', TEST_CLIPBOARD=str(clipboard))
     if what == 'log-copy':
-        # Capture pbcopy input without replacing the user's clipboard.
-        clipboard = root.parent / 'clipboard'
-        pbcopy = root.parent / 'pbcopy'
-        pbcopy.write_text('#!/bin/sh\ncat > "$TEST_CLIPBOARD"\n')
-        pbcopy.chmod(0o755)
-        extra_env.update(PATH=f'{root.parent}:{os.environ["PATH"]}', TEST_CLIPBOARD=str(clipboard))
         subprocess.run(['git', 'init', '-q', root], check=True)
         (root/'demo.py').write_text('for i in range(25): print(f"row-{i:02}")\n'
                                     'raise RuntimeError("ошибка界")\n')
         (root/'src/main.rs').write_text('fn main() { let n: u16 = "wrong"; }\n')
+    if what == 'shell':
+        extra_env.update(HOME=str(root.parent), ZDOTDIR=str(root.parent), HISTFILE='/dev/null')
+        (root.parent/'.zshrc').write_text("PROMPT='myshell> '\nRPROMPT=''\n")
+        (root/'.ide').mkdir()
+        (root/'.ide/project.json').write_text(json.dumps({'source_roots': ['src']}))
+        (root/'.venv/bin').mkdir(parents=True)
+        (root/'.venv/bin/python').symlink_to(sys.executable)
     s = Session(root, controlling=what in ('python-tty', 'python-steps'), extra_env=extra_env)
     try:
-        if what == 'test-python':
+        if what == 'shell':
+            def pid(name):
+                for _ in range(60):
+                    path = root / name
+                    if path.exists() and path.read_text().strip():
+                        return int(path.read_text())
+                    s.read(.05)
+                raise AssertionError(name)
+
+            def gone(process):
+                for _ in range(100):
+                    try:
+                        os.kill(process, 0)
+                    except ProcessLookupError:
+                        return
+                    time.sleep(.02)
+                raise AssertionError(f'PID {process} survived terminal close')
+
+            s.send(' ffdemo.py\r t')
+            s.wait('myshell>')
+            s.send('echo $$ >shell.pid; stty size; echo $PWD $VIRTUAL_ENV $PYTHONPATH\r')
+            shell = pid('shell.pid')
+            s.wait('14 124')
+            s.wait('project/.venv')
+            s.wait('project/src')
+            s.send('echo cargo test $((21+21))\r')
+            s.wait('cargo test 42')
+            s.send('sleep 30\r')
+            s.send('\x03')
+            s.send("printf '\\033[2J\\033[Hcopy-me\\n'\r")
+            s.wait('copy-me')
+            s.send(drag(1, 21, 7, 21))
+            s.wait("Скопировано в буфер обмена")
+            assert clipboard.read_text() == 'copy-me'
+            s.send('\x1d')
+            s.wait('NORMAL')
+            s.send('\x1b')
+            assert 'myshell>' not in s.read(.05)
+            s.send(' ro')
+            s.wait('Space r o к коду')
+            s.send(' t')
+            s.wait('myshell>')
+            s.send('echo $$ >again.pid\r')
+            assert pid('again.pid') == shell
+            s.send('\x1b[93;5u z\x1b[A\r')
+            s.wait('Размеры сохранены')
+            assert json.loads(settings.read_text())['layout']['terminal_height'] == 16
+            s.send(' tstty size\r')
+            s.wait('15 124')
+            s.send('sleep 60 &\recho $! >bg.pid\r')
+            bg = pid('bg.pid')
+            s.send('\x1d:restart\r')
+            s.wait('Завершить терминал')
+            s.send("n t/bin/sh -c 'echo $$ >fg.pid; exec sleep 60'\r")
+            fg = pid('fg.pid')
+            for keys in ['\x1d T', ':qa!\r', ' o\rsrc\r']:
+                s.send(keys)
+                s.wait('Завершить терминал')
+                s.send('n')
+            for process in [shell, bg, fg]:
+                os.kill(process, 0)
+            s.send(':term-close\ry')
+            s.wait('Терминал остановлен')
+            for process in [shell, bg, fg]:
+                gone(process)
+            s.send(':term\r')
+            s.wait('myshell>')
+            s.send('\x1b[<0;118;19M\x1b[<0;118;19m')
+            s.wait('Завершить терминал')
+            s.send('\x1b[<0;113;36M\x1b[<0;113;36m')
+            s.wait('Терминал остановлен')
+            s.send(' t')
+            s.wait('myshell>')
+            s.send('\x04')
+            s.wait('Сессия терминала завершена')
+            config = json.loads(settings.read_text())
+            config['terminal'] = {'enabled': False}
+            settings.write_text(json.dumps(config))
+            s.send(':reload\r t')
+            s.wait('Терминал выключен')
+            config['terminal'] = {'auto_start': True}
+            settings.write_text(json.dumps(config))
+            with (root.parent/'.zshrc').open('a') as rc:
+                rc.write('echo $$ >idle.pid\n')
+            s.close()
+            s = Session(root, extra_env=extra_env)
+            idle = pid('idle.pid')
+            assert 'myshell>' not in s.read(.05)
+            s.send(' techo $$ >reused.pid\r')
+            assert idle == pid('reused.pid')
+            s.send('\x1d')
+        elif what == 'test-python':
             s.send(' rl')
             s.wait('ещё не запускали тесты')
             s.send(' pv../test-env\r')
@@ -240,6 +339,7 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
             s.send(' ffdemo.py\r ra')
             s.wait('exit code 0', 15)
             s.wait('1 passed')
+            s.wait('default value 42')
             s.send('\x1bEkkkkT')
             s.wait('[T] other tests')
             s.send('jS')
@@ -271,10 +371,12 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
             s.send('jjjjjj rt')
             s.wait('exit code 0', 15)
             s.wait('2 passed')
+            s.wait('значение 44')
             s.send(' fftest_two.py\r rl')
             s.wait('exit code 0', 15)
             s.wait('2 passed')
             s.wait('TestDemo::test_selected')
+            s.wait('значение 44')
             s.send(' rt')
             s.wait('exit code 0', 15)
             s.wait('1 passed')
@@ -291,13 +393,16 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
             s.send(' rf')
             s.wait('exit code 0', 15)
             s.wait('2 passed')
+            s.wait('rust value 42')
             s.send('jjj rt')
             s.wait('exit code 0', 15)
             s.wait('test a::same ... ok')
+            s.wait('rust value 42')
             s.wait('1 filtered out')
             s.send(' ffunit.rs\r rl')
             s.wait('exit code 0', 15)
             s.wait('test a::same ... ok')
+            s.wait('rust value 42')
             s.send(' rf')
             s.wait('exit code 0', 15)
             s.wait('test unit::nested::one ... ok')
@@ -311,7 +416,73 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
             s.send(' ra')
             s.wait('exit code 0', 15)
             s.wait('test custom_test ... ok')
+            s.wait('custom 42')
             assert 'test extra ... ok' not in s.read(.02)
+        elif what == 'external-edit':
+            file = root/'demo.py'
+            s.send(' ffmain.rs\r ffdemo.py\rjll')
+            s.wait('2:3')
+            file.write_text(file.read_text().replace('42', '97'))
+            s.wait('number = 97')
+            s.wait('2:3')
+            temp = root/'new.py'
+            temp.write_text('замена\nновый текст\n')
+            temp.replace(file)
+            s.wait('новый текст')
+            s.wait('2:3')
+            s.send('gg0i# local \x1b')
+            s.wait('# local замена')
+            file.write_text('agent_edit = True\n')
+            s.wait('Файл изменён извне')
+            s.wait('! ● demo.py')
+            s.wait('# local замена')
+            s.send('\x13')
+            s.wait('Сохранение отменено')
+            assert file.read_text() == 'agent_edit = True\n'
+            s.send(':e!\r')
+            s.wait('agent_edit = True')
+            file.unlink()
+            s.wait('Файл недоступен')
+            s.wait('agent_edit = True')
+            file.write_text('restored = True\n')
+            s.wait('restored = True')
+            s.send('H')
+            s.wait('fn main()')
+            file.write_text('updated_in_background = True\n')
+            (root/'src/main.rs').write_text('fn updated() {}\n')
+            s.wait('fn updated()')
+            s.send('L')
+            s.wait('updated_in_background = True')
+        elif what == 'editor-copy':
+            file = root/'demo.py'
+            file.write_text('life()\nпривет мир\n界abc\n')
+            s.send(' ffdemo.py\rvey')
+            s.wait('Скопировано в буфер обмена')
+            assert clipboard.read_text() == 'life'
+            s.send('j0ve\x03')
+            assert clipboard.read_text() == 'привет'
+            s.send('ggVjy')
+            assert clipboard.read_text() == 'life()\nпривет мир'
+            s.send('yy')
+            assert clipboard.read_text() == 'life()'
+            clipboard.unlink()
+            s.send(drag(40, 3, 40, 3))
+            assert not clipboard.exists()
+            s.send(drag(43, 3, 40, 3))
+            s.wait('VISUAL')
+            assert clipboard.read_text() == 'life'
+            s.send(drag(42, 5, 47, 4))
+            assert clipboard.read_text() == 'мир\n界a'
+            s.send('\x1b')
+            s.send('gg0iNEW ')
+            s.send('\x1b')
+            s.send('0vey')
+            assert clipboard.read_text() == 'NEW'
+            pbcopy.write_text('#!/bin/sh\nexit 1\n')
+            s.send('wvey')
+            s.wait('Не удалось скопировать')
+            s.send('P\x13')
+            assert file.read_text().startswith('NEW life()\nlife\n')
         elif what == 'log-copy':
             def position(prefix):
                 match = re.search(rb'\x1b\[(\d+);(\d+)H\x1b\[[\d;]+m' + re.escape(prefix.encode()), s.screen)
@@ -748,7 +919,7 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
             s.send(' ffdemo.py\r')
             s.send(drag(31, 4, 38, 4))
             s.wait('Размеры сохранены')
-            s.send(' t')
+            s.send(' ro ro')
             s.send(drag(70, 23, 70, 20))
             data = json.loads(settings.read_text())
             assert data['layout']['sidebar_width'] == 38
@@ -766,7 +937,7 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
             s.send('\x1b')
             s.close()
             s = Session(root)
-            s.send(' t z')
+            s.send(' ro ro z')
             s.wait('Дерево 39')
             s.wait('Высота 16')
             s.send('\x1b')
@@ -899,6 +1070,7 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
             s.wait('VISUAL')
             assert re.search(rb'48;5;24muser_id\x1b', s.screen)
             s.send('y$p\x13')
+            s.wait('Сохранено')
             assert file.read_text().startswith('первое user_id = valueuser_id\n')
             s.send('u0vw')
             s.wait('VISUAL')
@@ -939,6 +1111,7 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
             assert file.read_text().startswith('    number = 42\n    result =')
             s.send('<\x1b')
             s.send(drag(42, 3, 43, 5))
+            s.wait('Скопировано в буфер обмена')
             s.wait('VISUAL')
             s.send('\x1f\x13')
             assert all(line.startswith('# ') for line in file.read_text().splitlines())
@@ -1354,12 +1527,15 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
                 s.send('0i#edit\x1b')
                 s.wait('#edit')
     finally:
-        s.close(what=='memory')
+        # A failed terminal assertion may leave the shell reading keystrokes.
+        s.close(what == 'memory' or (what == 'shell' and sys.exc_info()[0] is not None))
+    if what == 'shell':
+        gone(idle)
     print(what, 'ok',flush=True)
 
 
 if __name__ == '__main__':
-    for what in (sys.argv[1:] or ['memory','projects','sessions','project-search','text-search','explorer-search','file-copy','settings','resize','help','code-tools','yaml','words','line-edit','auto-pairs','completion','edit','mouse','tabs','tab-search','no-git','git-init','git-preview','git-review','git-explorer','git-tree','git-commit','log-copy','python-project','python-dap','python-tty','python-steps','rust']):
+    for what in (sys.argv[1:] or ['memory','shell','projects','sessions','project-search','text-search','explorer-search','file-copy','settings','resize','help','code-tools','yaml','words','external-edit','editor-copy','line-edit','auto-pairs','completion','edit','mouse','tabs','tab-search','no-git','git-init','git-preview','git-review','git-explorer','git-tree','git-commit','log-copy','python-project','python-dap','python-tty','python-steps','rust']):
         with tempfile.TemporaryDirectory() as d:
             project = Path(d) / 'project'
             project.mkdir()

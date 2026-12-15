@@ -2,6 +2,7 @@ use crate::terminal::{columns, width};
 use std::{
     collections::{BTreeSet, VecDeque},
     fs, io,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
@@ -44,6 +45,38 @@ struct Change {
     rev: u64,
     points: BTreeSet<usize>,
 }
+
+// Editors can write in place or atomically replace a file with another inode.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    inode: u64,
+    size: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl FileStamp {
+    fn read(path: &Path) -> io::Result<Self> {
+        let m = path.metadata()?;
+        if !m.is_file() {
+            return Err(io::Error::other("Нужен обычный файл"));
+        }
+        Ok(Self {
+            inode: m.ino(),
+            size: m.len(),
+            modified: (m.mtime(), m.mtime_nsec()),
+            changed: (m.ctime(), m.ctime_nsec()),
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DiskState {
+    Current(FileStamp),
+    Conflict(FileStamp),
+    Unavailable(Option<FileStamp>),
+}
+
 pub struct Buffer {
     analysis: std::cell::OnceCell<crate::analysis::Index>,
     yaml: crate::syntax::YamlCache,
@@ -60,6 +93,7 @@ pub struct Buffer {
     pub points: BTreeSet<usize>,
     pub query: Option<regex::Regex>,
     original: String,
+    disk: DiskState,
     crlf: bool,
     rev: u64,
     saved: u64,
@@ -108,19 +142,23 @@ fn literal_apostrophe(before: &str, lang: &str) -> bool {
 
 impl Buffer {
     pub fn load(path: &Path) -> io::Result<Self> {
-        if !path.is_file() {
-            return Err(io::Error::other("Нужен обычный файл"));
-        }
+        let stamp = FileStamp::read(path)?;
+        Ok(Self::from_text(path, stamp, Self::read_text(path)?))
+    }
+    fn read_text(path: &Path) -> io::Result<String> {
         let original = fs::read_to_string(path)?;
         if original.contains('\0') {
             return Err(io::Error::other("Двоичный файл"));
         }
+        Ok(original)
+    }
+    fn from_text(path: &Path, stamp: FileStamp, original: String) -> Self {
         let crlf = original.contains("\r\n") && !original.replace("\r\n", "").contains('\n');
         let lines = original
             .split(if crlf { "\r\n" } else { "\n" })
             .map(String::from)
             .collect();
-        Ok(Self {
+        Self {
             analysis: Default::default(),
             yaml: Default::default(),
             path: path.into(),
@@ -129,6 +167,7 @@ impl Buffer {
             diagnostics: vec![],
             lines,
             original,
+            disk: DiskState::Current(stamp),
             crlf,
             x: 0,
             y: 0,
@@ -143,7 +182,64 @@ impl Buffer {
             undo: VecDeque::new(),
             redo: vec![],
             bytes: 0,
-        })
+        }
+    }
+
+    pub fn disk_warning(&self) -> Option<&'static str> {
+        match self.disk {
+            DiskState::Current(_) => None,
+            DiskState::Conflict(_) => Some(
+                "Файл изменён извне · Вкладка содержит ваши правки · :e! отбросит их и загрузит файл с диска",
+            ),
+            DiskState::Unavailable(_) => {
+                Some("Файл недоступен · Во вкладке остался последний доступный текст")
+            }
+        }
+    }
+
+    pub fn poll_disk(&mut self) -> bool {
+        let stamp = FileStamp::read(&self.path).ok();
+        match self.disk {
+            DiskState::Current(s) if Some(s) == stamp => return false,
+            DiskState::Conflict(s) if Some(s) == stamp && self.dirty() => return false,
+            DiskState::Unavailable(s) if s == stamp => return false,
+            _ => {}
+        }
+        let Some(stamp) = stamp else {
+            self.disk = DiskState::Unavailable(None);
+            return true;
+        };
+        let text = Self::read_text(&self.path);
+        // A writer raced the read. Try the next snapshot instead of showing a partial edit.
+        if FileStamp::read(&self.path).ok() != Some(stamp) {
+            return false;
+        }
+        let Ok(text) = text else {
+            self.disk = DiskState::Unavailable(Some(stamp));
+            return true;
+        };
+        // A save or a metadata change must not discard undo history.
+        if text == self.original {
+            let had_warning = self.disk_warning().is_some();
+            self.disk = DiskState::Current(stamp);
+            return had_warning;
+        }
+        if self.dirty() {
+            self.disk = DiskState::Conflict(stamp);
+        } else {
+            self.replace_from_disk(Self::from_text(&self.path, stamp, text));
+        }
+        true
+    }
+
+    pub fn replace_from_disk(&mut self, mut next: Self) {
+        next.go(self.y, self.x);
+        next.top = self.top.min(next.y);
+        next.left = self.left.min(next.col());
+        next.query = self.query.take();
+        next.points = std::mem::take(&mut self.points);
+        next.points.retain(|&row| row < next.lines.len());
+        *self = next;
     }
     pub fn dirty(&self) -> bool {
         self.rev != self.saved
@@ -436,42 +532,48 @@ impl Buffer {
         Some(from..=to)
     }
 
+    pub fn selected_register(&self) -> Register {
+        let Some(((start, left), (end, right))) = self.text_span() else {
+            return Register::Lines(self.lines[self.selected_rows()].join("\n"));
+        };
+        let mut text = String::new();
+        for (i, line) in self.lines[start..=end].iter().enumerate() {
+            let from = if i == 0 { byte(line, left) } else { 0 };
+            let to = if start + i == end {
+                byte(line, right + 1)
+            } else {
+                line.len()
+            };
+            if i > 0 {
+                text.push('\n');
+            }
+            text.push_str(&line[from..to]);
+        }
+        Register::Text(text)
+    }
+
     pub fn take_selection(&mut self, cut: bool) -> Register {
+        let register = self.selected_register();
         let rows = self.selected_rows();
         let (start, end) = (*rows.start(), *rows.end());
-        let count = end - start + 1;
-        let (register, col, replacement) = if let Some(((_, left), (_, right))) = self.text_span() {
-            let first = &self.lines[start];
-            let last = &self.lines[end];
-            let a = byte(first, left);
-            let b = byte(last, right + 1);
-            let text = if start == end {
-                first[a..b].to_owned()
-            } else {
-                let mut text = first[a..].to_owned();
-                for line in &self.lines[start + 1..end] {
-                    text.push('\n');
-                    text.push_str(line);
-                }
-                text.push('\n');
-                text.push_str(&last[..b]);
-                text
-            };
-            (
-                Register::Text(text),
-                left,
-                vec![format!("{}{}", &first[..a], &last[b..])],
-            )
-        } else {
-            let lines = if count == self.lines.len() {
+        let span = self.text_span();
+        let col = span.map_or(0, |((_, left), _)| left);
+        self.anchor = None;
+        if cut {
+            let count = end - start + 1;
+            let replacement = if let Some((_, (_, right))) = span {
+                let first = &self.lines[start];
+                let last = &self.lines[end];
+                vec![format!(
+                    "{}{}",
+                    &first[..byte(first, col)],
+                    &last[byte(last, right + 1)..]
+                )]
+            } else if count == self.lines.len() {
                 vec![String::new()]
             } else {
                 vec![]
             };
-            (Register::Lines(self.lines[rows].join("\n")), 0, lines)
-        };
-        self.anchor = None;
-        if cut {
             self.replace(start, count, replacement, (start, col));
         } else {
             self.go(start, col);

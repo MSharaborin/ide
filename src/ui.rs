@@ -29,14 +29,14 @@ fn path_tail(path: &str, limit: usize) -> String {
     String::new()
 }
 
-struct Screen {
-    data: String,
+pub(crate) struct Screen {
+    pub(crate) data: String,
     w: usize,
     h: usize,
-    cursor: Option<(usize, usize)>,
+    pub(crate) cursor: Option<(usize, usize)>,
 }
 impl Screen {
-    fn at(&mut self, x: usize, y: usize, fg: u8, bg: u8) {
+    pub(crate) fn at(&mut self, x: usize, y: usize, fg: u8, bg: u8) {
         write!(
             self.data,
             "\x1b[{};{}H\x1b[38;5;{};48;5;{}m",
@@ -591,7 +591,16 @@ impl App {
             if self.insert { GREEN } else { BLUE },
             mode,
         );
-        if self.output_focused() {
+        if self.shell_focused() {
+            s.text(
+                9,
+                h - 2,
+                w - 9,
+                CYAN,
+                BAR,
+                "TERMINAL   Ctrl+] к коду   Ctrl+C прервать",
+            );
+        } else if self.output_focused() {
             let (row, col) = self.log.output_point();
             let count = self.log.lines.len();
             let mode = if self.log.output.selecting() {
@@ -692,14 +701,18 @@ impl App {
                 &format!("{}  UTF-8   {}:{}", b.lang(), b.y + 1, b.x + 1),
             )
         }
-        let hint = if self.completion.is_some() && self.insert {
+        let hint = if self.shell_focused() {
+            " PgUp/Dn прокрутка   [■] завершить   × скрыть"
+        } else if self.panel == Some(Panel::Terminal) && !self.insert {
+            " Space t в терминал   Space T завершить   Esc скрыть   Space z размер"
+        } else if self.completion.is_some() && self.insert {
             " ↑ ↓ выбор   Enter принять   Ctrl+E скрыть   Esc NORMAL"
         } else if self.panel == Some(Panel::Git) && self.focus != Focus::Panel {
             " Git · просмотр   Space g g управление   Esc закрыть"
         } else if self.insert {
             " Ctrl+N / Ctrl+P подсказки   Ctrl+/ комментарий   Shift+Tab отступ   Esc NORMAL"
         } else if visual {
-            " w/b по словам   e до конца слова   iw слово   y копировать   d вырезать   < > отступ   Esc снять"
+            " y или Ctrl+C копировать   w/b по словам   e до конца слова   iw слово   d вырезать   < > отступ   Esc снять"
         } else if reading_help {
             if w < 72 {
                 " ← → раздел   ↑ ↓ текст   PgUp/Dn   Esc назад"
@@ -728,7 +741,7 @@ impl App {
         } else if self.focus == Focus::Editor && !unused_hint.is_empty() {
             &unused_hint
         } else if self.panel == Some(Panel::Output) {
-            " Space r o перейти в OUTPUT   Space t скрыть   Space r s стоп   Space h помощь"
+            " Space r o перейти в OUTPUT   Esc скрыть   Space r s стоп   Space h помощь"
         } else {
             " w/b/e по словам   v выделить   V строки   P вставить ниже   Ctrl+/ комментарий   gd определение   / поиск   Space h помощь"
         };
@@ -782,7 +795,7 @@ impl App {
                 format!(" {} {}", p.label, p.text)
             };
             s.line(h - 1, TEXT, SELECT, &label);
-            if matches!(p.ask, Ask::Discard) {
+            if matches!(p.ask, Ask::Discard | Ask::Shell(_)) {
                 s.text(w - 14, h - 1, 7, BG, RED, " [Да] ");
                 s.text(w - 7, h - 1, 7, TEXT, BAR, " [Нет] ");
                 s.cursor = None;
@@ -806,6 +819,13 @@ impl App {
                     ),
                 )
             }
+        } else if self.prefix == " " {
+            s.line(
+                h - 1,
+                BLUE,
+                BG,
+                " Space   t терминал   T завершить терминал   r запуск и OUTPUT   g Git   h помощь",
+            );
         } else if self.prefix == " r" {
             s.line(h - 1, BLUE, BG, " Space r   r запуск   s стоп   o OUTPUT   Тесты · a все   f файл   t под курсором   l повторить");
         } else if self.prefix == " g" {
@@ -814,6 +834,11 @@ impl App {
             s.line(h - 1, BLUE, BG, &self.prefix.replace(' ', " Space "))
         } else if !self.message.is_empty() {
             s.line(h - 1, GOLD, BG, &self.message)
+        } else if self.view == View::File
+            && self.focus == Focus::Editor
+            && let Some(warning) = self.tabs.get(self.tab).and_then(Buffer::disk_warning)
+        {
+            s.line(h - 1, GOLD, BG, warning)
         } else {
             s.line(h - 1, DIM, BG, hint)
         }
@@ -1056,38 +1081,41 @@ impl App {
         let n = s.h - 3 - head;
         let w = s.w;
         s.line(head, DIM, BAR, "");
-        for (i, (kind, label)) in [
-            (Panel::Output, " OUTPUT"),
-            (Panel::Debug, " DEBUG"),
-            (Panel::Git, " GIT"),
-            (Panel::Help, " HELP"),
-        ]
-        .iter()
-        .enumerate()
-        {
+        let mut start = 0;
+        for (kind, label, width) in self.panel_tabs() {
+            let active = kind.is_none() || kind == Some(p);
+            let fg = if active {
+                BLUE
+            } else if kind == Some(Panel::Terminal) && self.shell.is_some() {
+                GREEN
+            } else {
+                DIM
+            };
             s.text(
-                i * 10,
+                start,
                 head,
-                10,
-                if p == *kind { BLUE } else { DIM },
-                if p == *kind { SELECT } else { BAR },
+                width,
+                fg,
+                if active { SELECT } else { BAR },
                 label,
-            )
+            );
+            start += width;
         }
-        if p == Panel::Git {
-            s.text(30, head, 12, CYAN, SELECT, " История h ");
-            if w >= 60 {
-                s.text(42, head, 10, DIM, BAR, " HELP");
-            }
+        let grip = self.grip_end() - start;
+        if p == Panel::Terminal {
+            s.text(w - 9, head, 5, RED, BAR, " [■] ");
         }
-        let start = self.grip_start();
-        let grip = w - start - 4;
         let fg = if self.resize.is_some() { CYAN } else { DIM };
         s.text(start, head, grip, fg, BAR, &"─".repeat(grip));
         s.text(start + (grip - 1) / 2, head, 1, fg, BAR, "↕");
         s.text(w - 4, head, 4, DIM, BAR, " ×");
         let y = head + 1;
         match p {
+            Panel::Terminal => {
+                if let Some(sh) = &self.shell {
+                    sh.draw(s, y, self.shell_focused());
+                }
+            }
             Panel::Help => {
                 let lines = self.help.lines(w);
                 let count = n - 1;
@@ -1349,19 +1377,22 @@ impl App {
         } else if y == bottom {
             if x >= w - 4 {
                 self.close_panel()
-            } else if self.panel == Some(Panel::Git) && (30..42).contains(&x) {
-                self.git_action(git::Action::History(0))?
-            } else if self.panel == Some(Panel::Git) && w >= 60 && (42..52).contains(&x) {
-                self.open_help()
-            } else if let Some(&p) =
-                [Panel::Output, Panel::Debug, Panel::Git, Panel::Help].get(x / 10)
-            {
-                if p == Panel::Git {
-                    self.git_action(git::Action::Status)?
-                } else if p == Panel::Help {
-                    self.open_help()
-                } else {
-                    self.panel(p, true)
+            } else if x >= self.grip_end() {
+                self.confirm_shell(shell::Action::Stop);
+            } else {
+                let mut end = 0;
+                for (p, _, width) in self.panel_tabs() {
+                    end += width;
+                    if x < end {
+                        match p {
+                            None => self.git_action(git::Action::History(0))?,
+                            Some(Panel::Git) => self.git_action(git::Action::Status)?,
+                            Some(Panel::Help) => self.open_help(),
+                            Some(Panel::Terminal) => self.open_shell(true)?,
+                            Some(other) => self.panel(other, true),
+                        }
+                        break;
+                    }
                 }
             }
         } else if y > bottom {
@@ -1414,7 +1445,7 @@ impl App {
                 } else if x < side + 8 {
                     self.breakpoint()?
                 } else {
-                    self.drag_line = Some(row)
+                    self.editor_drag = Some((row, b.x))
                 }
             }
         }

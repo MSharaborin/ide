@@ -93,6 +93,7 @@ impl Settings {
             return Err(io::Error::other("settings.json · ожидается объект JSON"));
         }
         for key in [
+            "terminal",
             "lsp",
             "ruff",
             "lsp/rust_analyzer",
@@ -113,6 +114,11 @@ impl Settings {
             }
         }
         for key in [
+            "terminal/enabled",
+            "terminal/auto_start",
+            "terminal/activate_venv",
+            "terminal/use_source_roots",
+            "terminal/copy_on_select",
             "lsp/enabled",
             "lsp/completion",
             "lsp/diagnostics",
@@ -128,6 +134,21 @@ impl Settings {
                     "settings.json · {key} ожидает true или false"
                 )));
             }
+        }
+        let term = &data["terminal"];
+        if term
+            .get("shell")
+            .is_some_and(|s| !s.as_str().is_some_and(|s| !s.trim().is_empty()))
+            || term
+                .get("scrollback")
+                .is_some_and(|v| !matches!(v.as_u64(), Some(0..=100_000)))
+            || term
+                .get("start_directory")
+                .is_some_and(|v| v != "project" && v != "file")
+        {
+            return Err(io::Error::other(
+                "settings.json · terminal: проверьте shell, scrollback (0-100000) и start_directory (project/file)",
+            ));
         }
         if data["lsp"].get("idle_timeout").is_some_and(|v| !v.is_u64()) {
             return Err(io::Error::other(
@@ -321,8 +342,11 @@ impl App {
             let latest = Settings::load(&file)?;
             let mut next = latest.0.clone();
             next["highlight_git"] = json!(latest.highlight_git());
-            for key in ["lsp", "ruff", "tools", "git_colors"] {
+            for key in ["lsp", "ruff", "tools", "git_colors", "terminal"] {
                 next[key] = latest.section(key);
+            }
+            if next["layout"].get("terminal_height").is_none() {
+                next["layout"]["terminal_height"] = DEFAULTS["layout"]["terminal_height"].clone();
             }
             if next != latest.0 {
                 Settings(next, None).write(&file, false)?;
@@ -424,7 +448,12 @@ impl App {
                 tab.diagnostics.retain(|d| d.source != "ruff");
             }
         }
+        let disable = self.settings.0["terminal"]["enabled"] != false
+            && next.0["terminal"]["enabled"] == false;
         self.settings = next;
+        if disable && self.shell.is_some() {
+            self.confirm_shell(shell::Action::Stop);
+        }
     }
 
     pub fn save_layout(&mut self, original: Option<&Value>) -> io::Result<()> {
@@ -477,6 +506,12 @@ mod tests {
             r#"{"git_colors": {"untracked": -1}}"#,
             r#"{"git_colors": {"unstaged": 256}}"#,
             r#"{"git_colors": {"staged": 3.5}}"#,
+            r#"{"terminal": false}"#,
+            r#"{"terminal": {"enabled": "false"}}"#,
+            r#"{"terminal": {"shell": " "}}"#,
+            r#"{"terminal": {"start_directory": "home"}}"#,
+            r#"{"terminal": {"scrollback": 100001}}"#,
+            r#"{"layout": {"terminal_height": 0}}"#,
             r#"{"layout": {"git_height": -1}}"#,
             r#"{"layout": {"sidebar_width": 1.5}}"#,
             r#"{"tab_size": 0}"#,

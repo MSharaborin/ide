@@ -149,9 +149,12 @@ impl App {
             return Ok(());
         }
         // Keep the current workspace intact if loading the destination or saving fails.
-        let mut next = Self::new(dir)?;
+        let mut next = Self::new(dir.clone())?;
         if save {
             self.save_all()?;
+        }
+        if self.confirm_shell(shell::Action::Switch(dir)) {
+            return Ok(());
         }
         self.save_session()?;
         next.load_session();
@@ -163,6 +166,7 @@ impl App {
         next.tree.clipboard = std::mem::take(&mut self.tree.clipboard);
         next.remember_project();
         *self = next;
+        self.auto_shell();
         Ok(())
     }
 

@@ -128,7 +128,32 @@ pub struct Input {
     last_shift: Option<Instant>,
 }
 impl Input {
-    pub fn key(&mut self, timeout: i32) -> io::Result<Option<Key>> {
+    pub fn key(
+        &mut self,
+        mut timeout: i32,
+        shell: Option<libc::pollfd>,
+    ) -> io::Result<Option<Key>> {
+        // Wake the event loop for PTY traffic without polling an idle shell.
+        if self.pending.is_none()
+            && let Some(pty) = shell
+        {
+            let mut fds = [
+                libc::pollfd {
+                    fd: 0,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                pty,
+            ];
+            let n = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout) };
+            if n < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                return Err(io::Error::last_os_error());
+            }
+            if fds[0].revents == 0 {
+                return Ok(None);
+            }
+            timeout = 0;
+        }
         let key = self.read_key(timeout)?;
         if !matches!(key, None | Some(Key::Unknown)) {
             self.cancel_shift();
@@ -203,6 +228,7 @@ impl Input {
             .and_then(char::from_u32);
         if flags & 4 != 0 {
             return match base.or_else(|| char::from_u32(code)) {
+                Some(']') => Ctrl(']'),
                 Some('/' | '_') => Ctrl('/'),
                 Some(c) if c.is_ascii_alphabetic() => Ctrl(c.to_ascii_lowercase()),
                 _ => Unknown,
@@ -323,6 +349,7 @@ impl Input {
                     _ => Unknown,
                 }
             }
+            29 => Ctrl(']'),
             31 => Ctrl('/'),
             8 | 127 => Back,
             13 | 10 => Enter,

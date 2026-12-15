@@ -90,7 +90,11 @@ impl App {
         let mut labels: Vec<_> = self
             .tabs
             .iter()
-            .map(|b| format!("{}{}", if b.dirty() { "● " } else { "" }, name(&b.path)))
+            .map(|b| {
+                let warning = if b.disk_warning().is_some() { "! " } else { "" };
+                let dirty = if b.dirty() { "● " } else { "" };
+                format!("{warning}{dirty}{}", name(&b.path))
+            })
             .collect();
         if self.git.history.is_some() {
             labels.push(

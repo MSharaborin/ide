@@ -15,6 +15,7 @@
     "git_height": null,
     "help_height": null,
     "output_height": null,
+    "terminal_height": 15,
     "sidebar_width": null
   },
   "lsp": {
@@ -65,6 +66,16 @@
     ]
   },
   "tab_size": 4,
+  "terminal": {
+    "enabled": true,
+    "shell": "/bin/zsh",
+    "auto_start": false,
+    "activate_venv": true,
+    "use_source_roots": true,
+    "scrollback": 5000,
+    "copy_on_select": true,
+    "start_directory": "project"
+  },
   "tools": {
     "cargo": null,
     "debugpy_adapter": null,

@@ -282,11 +282,9 @@ impl App {
             if b.dirty() {
                 return true;
             }
-            if let Ok(mut next) = Buffer::load(&b.path) {
-                if next.lines != b.lines {
-                    next.go(b.y, b.x);
-                    next.points = std::mem::take(&mut b.points);
-                    *b = next;
+            if let Ok(next) = Buffer::load(&b.path) {
+                if next.lines != b.lines || b.disk_warning().is_some() {
+                    b.replace_from_disk(next);
                 }
                 true
             } else {
@@ -446,8 +444,41 @@ impl App {
         self.panel(Panel::Debug, false);
         Ok(())
     }
+    fn poll_open_files(&mut self) -> bool {
+        // The replacement preview must keep its original snapshot until confirmation.
+        if self.last_disk_poll.elapsed() < std::time::Duration::from_millis(500)
+            || self
+                .prompt
+                .as_ref()
+                .is_some_and(|p| matches!(p.ask, Ask::Replace(_)))
+        {
+            return false;
+        }
+        self.last_disk_poll = std::time::Instant::now();
+        let mut changed = false;
+        for (i, b) in self.tabs.iter_mut().enumerate() {
+            if b.poll_disk() {
+                changed = true;
+                if i == self.tab {
+                    self.editor_drag = None;
+                    self.completion = None;
+                    if self.focus == Focus::Editor
+                        && self.view == View::File
+                        && b.disk_warning().is_some()
+                    {
+                        self.message.clear();
+                    }
+                }
+            }
+        }
+        self.git.status_pending |= changed;
+        changed
+    }
+
     pub fn tick(&mut self) -> io::Result<bool> {
-        let mut changed = self.poll_git()?;
+        let mut changed = self.poll_shell();
+        changed |= self.poll_open_files();
+        changed |= self.poll_git()?;
         changed |= self.poll_search()?;
         changed |= self.poll_languages();
         changed |= self.poll_ruff()?;

@@ -1,15 +1,9 @@
 mod output;
 pub use output::{Output, character};
 
-use crate::{App, Key, Log, Panel, resize::Divider, terminal::width};
+use crate::{App, Key, Log, Panel, clipboard::copy, resize::Divider, terminal::width};
 use regex::Regex;
-use std::{
-    borrow::Cow,
-    io::{self, Write},
-    ops::Range,
-    process::{Command, Stdio},
-    sync::LazyLock,
-};
+use std::{borrow::Cow, io, ops::Range, sync::LazyLock};
 
 // Draw and copy the same plain text. Strip CSI formatting and OSC links,
 // including when a control sequence arrived over several output chunks.
@@ -102,22 +96,6 @@ impl Drag {
         }
         result
     }
-}
-
-fn copy(text: &str) -> io::Result<()> {
-    let mut child = Command::new("pbcopy")
-        .env("LC_ALL", "en_US.UTF-8")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let written = child.stdin.take().unwrap().write_all(text.as_bytes());
-    let status = child.wait()?;
-    written?;
-    if !status.success() {
-        return Err(io::Error::other(format!("pbcopy · {status}")));
-    }
-    Ok(())
 }
 
 impl App {

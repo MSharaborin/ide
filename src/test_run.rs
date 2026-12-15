@@ -203,13 +203,18 @@ impl App {
             Run::Pytest(nodes) => {
                 let mut cmd = Command::new(self.settings.python(root));
                 cmd.envs(self.settings.python_env(root)?)
-                    .args(["-u", "-m", "pytest", "-v", "--color=no"])
+                    .args(["-u", "-m", "pytest", "-v", "-s", "--color=no"])
                     .args(nodes);
                 (cmd, root)
             }
             Run::Cargo(dir, args) => {
                 let mut cmd = Command::new(self.settings.tool("cargo").unwrap_or("cargo"));
                 cmd.arg("test").args(args);
+                // Exact test filters already include the separator for libtest.
+                if !args.iter().any(|arg| arg == "--") {
+                    cmd.arg("--");
+                }
+                cmd.arg("--nocapture");
                 (cmd, dir)
             }
         };
