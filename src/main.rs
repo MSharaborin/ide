@@ -5,8 +5,11 @@ mod completion;
 mod debug;
 mod definition;
 mod diff;
+mod docker;
 mod editor;
 mod explorer;
+#[cfg(target_os = "macos")]
+mod fonts;
 mod git;
 mod help;
 mod log_selection;
@@ -50,6 +53,7 @@ enum Focus {
 }
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum Panel {
+    Docker,
     Output,
     Debug,
     Git,
@@ -60,6 +64,8 @@ enum Ask {
     Shell(shell::Action),
     Command,
     OutputSearch,
+    DockerSearch,
+    DockerLogSearch,
     Replace(substitute::Plan),
     Venv,
     Find,
@@ -127,11 +133,13 @@ struct App {
     insert: bool,
     prefix: String,
     register: Option<editor::Register>,
+    before_mouse_copy: Option<editor::Register>,
     message: String,
     exit: bool,
     restart: Option<PathBuf>,
     restoring: session::Reviews,
     git: Git,
+    docker: docker::Docker,
     log: Log,
     job: Option<Job>,
     shell: Option<shell::Shell>,
@@ -146,11 +154,14 @@ struct App {
     panel_scroll: usize,
     help: help::Help,
     settings: settings::Settings,
+    #[cfg(target_os = "macos")]
+    fonts: fonts::Renderer,
     resize: Option<resize::Resize>,
     lsp: lsp::Manager,
     ruff: ruff::Checker,
     jumps: Vec<definition::Position>,
     editor_drag: Option<(usize, usize)>,
+    last_editor_click: Option<((usize, usize), std::time::Instant)>,
     completion: Option<completion::Completion>,
 }
 impl App {
@@ -174,11 +185,13 @@ impl App {
             insert: false,
             prefix: String::new(),
             register: None,
+            before_mouse_copy: None,
             message: String::new(),
             exit: false,
             restart: None,
             restoring: Default::default(),
             git,
+            docker: Default::default(),
             log: Log::default(),
             job: None,
             shell: None,
@@ -193,17 +206,21 @@ impl App {
             panel_scroll: 0,
             help: help::Help::default(),
             settings: settings::Settings::default(),
+            #[cfg(target_os = "macos")]
+            fonts: fonts::Renderer::default(),
             resize: None,
             lsp: Default::default(),
             ruff: Default::default(),
             jumps: vec![],
             editor_drag: None,
+            last_editor_click: None,
             completion: None,
         })
     }
     fn open(&mut self, path: &Path) -> io::Result<()> {
         self.completion = None;
         self.editor_drag = None;
+        self.last_editor_click = None;
         if let Some(b) = self.tabs.get_mut(self.tab) {
             b.anchor = None;
         }
@@ -233,12 +250,25 @@ impl App {
         })
     }
     fn panel(&mut self, p: Panel, focus: bool) {
+        if self.panel == Some(Panel::Docker) && p != Panel::Docker {
+            self.docker = Default::default();
+        }
         self.insert = false;
         self.panel = Some(p);
         self.panel_scroll = 0;
         if focus {
             self.focus = Focus::Panel
         }
+    }
+    fn editor_selection(&self) -> bool {
+        self.focus == Focus::Editor
+            && self.view == View::File
+            && self.tabs.get(self.tab).is_some_and(|b| b.anchor.is_some())
+    }
+    fn center_editor_cursor(&mut self) {
+        let height = self.layout().1.saturating_sub(2);
+        let b = &mut self.tabs[self.tab];
+        b.top = b.y.saturating_sub(height / 2);
     }
     fn editor_focus(&mut self) {
         self.insert = false;
@@ -330,6 +360,7 @@ fn main() -> io::Result<()> {
     app.remember_project();
     app.size = term.size();
     app.auto_shell();
+    app.auto_docker();
     let result = app.run(&term);
     drop(term);
     if let Some(executable) = app.restart.take() {

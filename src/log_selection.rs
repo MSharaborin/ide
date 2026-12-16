@@ -100,11 +100,16 @@ impl Drag {
 
 impl App {
     pub fn dragging_log(&self) -> bool {
-        self.log.drag.is_some() || self.git.log.drag.is_some()
+        self.log.drag.is_some() || self.git.log.drag.is_some() || self.docker.log.drag.is_some()
     }
 
     pub fn log_mouse(&mut self, key: &Key) -> io::Result<bool> {
-        let drag = self.log.drag.take().or_else(|| self.git.log.drag.take());
+        let drag = self
+            .log
+            .drag
+            .take()
+            .or_else(|| self.git.log.drag.take())
+            .or_else(|| self.docker.log.drag.take());
         let Some(panel) = self.panel else {
             return Ok(false);
         };
@@ -121,19 +126,21 @@ impl App {
         if w < 48 || h < 12 {
             return Ok(false);
         }
-        let commit_row = panel == Panel::Git && !self.git.branch.is_empty();
-        let first_y = self.layout().1 + 1 + usize::from(commit_row);
+        let header = (panel == Panel::Git && !self.git.branch.is_empty()) || panel == Panel::Docker;
+        let first_y = self.layout().1 + 1 + usize::from(header);
         let height = h - 2 - first_y;
         let left = match panel {
             Panel::Output => 1,
             Panel::Debug if !self.debug.paused => 1,
             Panel::Git => self.dimension(Divider::Files) + 1,
+            Panel::Docker => self.dimension(Divider::Containers) + 1,
             _ => return Ok(false),
         };
-        let log = if panel == Panel::Git {
-            &mut self.git.log
-        } else {
-            &mut self.log
+        let interactive = matches!(panel, Panel::Output | Panel::Docker);
+        let log = match panel {
+            Panel::Git => &mut self.git.log,
+            Panel::Docker => &mut self.docker.log,
+            _ => &mut self.log,
         };
         // While selecting, wheel events belong to the log, even over the Git tree.
         if let Key::Mouse(_, _, button @ (64 | 65)) = *key {
@@ -144,7 +151,7 @@ impl App {
         }
         let row = log.first_visible(height) + y.saturating_sub(first_y).min(height - 1);
         let point_row = row.min(log.lines.len().saturating_sub(1));
-        let offset = if panel == Panel::Output
+        let offset = if interactive
             && log.output.left > 0
             && let Some(line) = log.lines.get(point_row)
         {
@@ -158,7 +165,7 @@ impl App {
         {
             selection.end = point;
             if matches!(key, Key::Release(..)) {
-                if panel == Panel::Output {
+                if interactive {
                     log.output.click(point);
                 }
                 let text = selection.text(log);
@@ -173,7 +180,7 @@ impl App {
             return Ok(true);
         }
         if (first_y..h - 2).contains(&y) && x >= left && row < log.lines.len() {
-            if panel == Panel::Output {
+            if interactive {
                 log.output.click(point);
             }
             log.drag = Some(Drag {

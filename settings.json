@@ -1,6 +1,23 @@
 {
   "auto_pairs": true,
   "surround_selection": true,
+  "docker": {
+    "enabled": true,
+    "auto_start": false,
+    "socket": null,
+    "refresh_interval": 5,
+    "group_by_compose": true,
+    "log_tail": 200,
+    "max_log_memory_mb": 2,
+    "follow_logs": true
+  },
+  "fonts": {
+    "docker": { "family": null, "size": null },
+    "editor": { "family": null, "size": null },
+    "explorer": { "family": null, "size": null },
+    "git": { "family": null, "size": null },
+    "terminal": { "family": null, "size": null }
+  },
   "git_colors": {
     "staged": 78,
     "unstaged": 208,
@@ -9,6 +26,8 @@
   "highlight_git": true,
   "highlight_unused": true,
   "layout": {
+    "docker_height": 16,
+    "docker_containers_width": 32,
     "debug_height": null,
     "debug_variables_width": null,
     "diff_left_width": null,
@@ -57,6 +76,7 @@
       }
     }
   },
+  "max_line_length": 80,
   "projects": {},
   "ruff": {
     "on_save": true,

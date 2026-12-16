@@ -233,6 +233,7 @@ impl App {
         let b = &mut self.tabs[self.tab];
         b.go(hit.row, hit.col);
         b.query = search.pattern;
+        self.center_editor_cursor();
         Ok(())
     }
 

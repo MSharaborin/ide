@@ -66,7 +66,9 @@ impl App {
         if self.panel == Some(Panel::Help)
             && let Some((panel, focus, scroll)) = self.help.previous.take()
         {
-            if panel == Some(Panel::Terminal) && self.shell.is_none() {
+            if (panel == Some(Panel::Terminal) && self.shell.is_none())
+                || (panel == Some(Panel::Docker) && !self.settings.docker_enabled())
+            {
                 self.panel = None;
                 self.editor_focus();
                 return;
@@ -75,6 +77,9 @@ impl App {
             self.panel_scroll = scroll;
             self.focus = focus;
             return;
+        }
+        if self.panel == Some(Panel::Docker) {
+            self.docker = Default::default();
         }
         self.panel = None;
         self.editor_focus();

@@ -1,5 +1,6 @@
 // A file-local index shared by declaration motions and unused-name hints.
 // All spans are byte ranges into the original line. Cursor columns are characters.
+use crate::syntax;
 use regex::Regex;
 use std::{
     collections::{BTreeMap, HashSet},
@@ -52,22 +53,30 @@ impl Token<'_> {
 
 #[derive(Default)]
 struct Lexer {
+    python: syntax::python::Python,
     end_quote: String,
     comment_depth: usize,
 }
 
 impl Lexer {
     fn tokens<'a>(&mut self, line: &'a str, python: bool) -> Vec<Token<'a>> {
-        static PY: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r#""""|'''|"(?:\\.|[^"\\])*"?|'(?:\\.|[^'\\])*'?|\w+|==|\S"#).unwrap()
-        });
+        let mut tokens = Vec::new();
+        let mut pos = 0;
+        if python {
+            self.python.spans(line, |text, color| {
+                if !matches!(color, syntax::GREEN | syntax::DIM)
+                    && !text.starts_with(char::is_whitespace)
+                {
+                    tokens.push(Token { text, start: pos });
+                }
+                pos += text.len();
+            });
+            return tokens;
+        }
         static RS: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(r##"//|/\*|[bc]?r#*"|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])'|\w+|::|==|\S"##)
                 .unwrap()
         });
-        let pattern = if python { &*PY } else { &*RS };
-        let mut tokens = Vec::new();
-        let mut pos = 0;
         while pos < line.len() {
             if !self.end_quote.is_empty() {
                 let Some(end) = line[pos..].find(&self.end_quote) else {
@@ -101,18 +110,16 @@ impl Lexer {
                 }
                 continue;
             }
-            let Some(m) = pattern.find_at(line, pos) else {
+            let Some(m) = RS.find_at(line, pos) else {
                 break;
             };
             pos = m.end();
             let text = m.as_str();
             match text {
-                "#" if python => break,
-                "//" if !python => break,
-                "/*" if !python => self.comment_depth = 1,
-                "\"\"\"" | "'''" if python => self.end_quote = text.into(),
-                "\"" if !python => self.end_quote.push('"'),
-                _ if !python && !text.starts_with('"') && text.ends_with('"') => {
+                "//" => break,
+                "/*" => self.comment_depth = 1,
+                "\"" => self.end_quote.push('"'),
+                _ if !text.starts_with('"') && text.ends_with('"') => {
                     self.end_quote = format!("\"{}", "#".repeat(text.matches('#').count()));
                 }
                 _ => tokens.push(Token {
@@ -244,14 +251,11 @@ pub fn index(lang: &str, lines: &[String]) -> Index {
                 }
             }
             if !token.ident() {
-                // Capture identifiers interpolated in f-strings and Rust format strings.
-                if (!python || matches!(prev, "f" | "F" | "rf" | "fr")) && name.contains('{') {
+                // Python fields are already code tokens. Rust format strings are opaque.
+                if !python && name.contains('{') {
                     for part in name.split('{').skip(1) {
                         if let Some((expr, _)) = part.split_once('}') {
-                            for symbol in expr.split(|c: char| {
-                                !(c.is_alphanumeric() || c == '_' || python && c == '.')
-                            }) {
-                                let symbol = symbol.split('.').next().unwrap();
+                            for symbol in expr.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
                                 uses.insert((scope, symbol));
                                 uses.insert((0, symbol));
                             }

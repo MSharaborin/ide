@@ -99,6 +99,9 @@ impl App {
         Ok(())
     }
     fn command(&mut self, s: &str) -> io::Result<()> {
+        if s == "docker" {
+            return self.open_docker();
+        }
         if matches!(s, "lsp" | "lsp-restart") {
             if s == "lsp-restart" {
                 self.reset_servers(true, true);
@@ -315,7 +318,11 @@ impl App {
         if key == Esc || key == Ctrl('c') {
             return Ok(());
         }
-        if matches!(p.ask, Ask::OutputSearch) && key == Ctrl('u') {
+        if matches!(
+            p.ask,
+            Ask::OutputSearch | Ask::DockerSearch | Ask::DockerLogSearch
+        ) && key == Ctrl('u')
+        {
             p.text.clear();
         }
         if matches!(p.ask, Ask::Origin) {
@@ -428,6 +435,8 @@ impl App {
                 match p.ask {
                     Ask::Command => self.command(text)?,
                     Ask::OutputSearch => self.log.search_output(&p.text)?,
+                    Ask::DockerSearch => self.docker.search(&p.text, false, true)?,
+                    Ask::DockerLogSearch => self.docker.log.search_output(&p.text)?,
                     Ask::Origin => self.git_action(Action::AddOrigin(text.into()))?,
                     Ask::Venv => {
                         let choice =
@@ -517,6 +526,19 @@ impl App {
             self.prefix.clear();
             return Ok(());
         };
+        if self.docker_focused() && self.prefix == "g" {
+            self.prefix.clear();
+            if c == 'g' {
+                if self.docker.logs_focused {
+                    if !self.docker.log.lines.is_empty() {
+                        self.docker.log.output.move_to((0, 0));
+                    }
+                } else {
+                    self.docker.select(0);
+                }
+            }
+            return Ok(());
+        }
         if self.output_focused() && self.prefix == "g" {
             self.prefix.clear();
             if c == 'g' {
@@ -541,7 +563,7 @@ impl App {
         if self.view != View::File
             && matches!(
                 seq.as_str(),
-                " w" | "dd" | "yy" | "gg" | " db" | " rr" | " dd" | " fs"
+                " w" | "dd" | "de" | "yy" | "gg" | " db" | " rr" | " dd" | " fs"
             )
         {
             return Ok(());
@@ -559,6 +581,9 @@ impl App {
                 if let Some(b) = self.tabs.get_mut(self.tab) {
                     if let Some((y, x)) = b.analysis().jump(b.y, c == 'f', seq.starts_with(']')) {
                         b.go(y, x);
+                        if c == 'c' {
+                            self.center_editor_cursor();
+                        }
                     } else {
                         self.message = "Нет подходящего объявления в этом направлении".into();
                     }
@@ -620,15 +645,29 @@ impl App {
             " gp" => self.git_action(Action::Pull)?,
             " gP" => self.git_action(Action::Push)?,
             " h" => self.open_help(),
+            " D" => {
+                if self.docker_focused() {
+                    self.editor_focus();
+                } else {
+                    self.open_docker()?;
+                }
+            }
             " t" => self.open_shell(true)?,
             " T" => {
                 self.confirm_shell(shell::Action::Stop);
             }
-            "dd" | "yy" | "gg" if !self.tabs.is_empty() => {
+            "dd" | "de" | "yy" | "gg" if !self.tabs.is_empty() => {
                 let b = &mut self.tabs[self.tab];
                 match seq.as_str() {
                     "gg" => b.go(0, 0),
                     "dd" => self.register = Some(b.take_selection(true)),
+                    "de" => {
+                        let (y, x) = b.word_end_position();
+                        if y > b.y || b.x < b.len() {
+                            b.anchor = Some(Selection::Text(y, x));
+                            self.register = Some(b.take_selection(true));
+                        }
+                    }
                     _ => {
                         let register = b.take_selection(false);
                         self.copy_editor(register);
@@ -651,9 +690,20 @@ impl App {
         self.register = Some(register);
     }
 
+    fn copy_mouse_selection(&mut self) {
+        // Auto-copy still updates both clipboards. Visual P uses the source
+        // from before the mouse selected the replacement target.
+        self.before_mouse_copy = self.register.take();
+        self.copy_editor(self.tabs[self.tab].selected_register());
+    }
+
     pub fn handle(&mut self, key: Key) -> io::Result<()> {
         // A late Git response must not steal focus after the user starts working.
         self.restoring.active = None;
+        if self.before_mouse_copy.is_some() && !self.editor_selection() {
+            self.before_mouse_copy = None;
+        }
+        let last_click = self.last_editor_click.take();
         if self.dragging_log() && self.log_mouse(&key)? {
             return Ok(());
         }
@@ -669,8 +719,9 @@ impl App {
                 if matches!(key, Mouse(..)) {
                     self.editor_drag = Some(start);
                 } else if b.anchor.is_some() {
-                    let register = b.selected_register();
-                    self.copy_editor(register);
+                    self.copy_mouse_selection();
+                } else if b.x < b.len() {
+                    self.last_editor_click = Some((start, std::time::Instant::now()));
                 }
             }
             return Ok(());
@@ -738,6 +789,9 @@ impl App {
             return Ok(());
         }
         if self.completion_key(&key) {
+            return Ok(());
+        }
+        if self.docker_focused() && self.prefix.is_empty() && self.docker_key(&key)? {
             return Ok(());
         }
         if self.output_focused() && self.prefix.is_empty() && self.output_key(&key)? {
@@ -810,6 +864,17 @@ impl App {
                     self.register = Some(b.take_selection(true));
                     return Ok(());
                 }
+                Ch('P') if !self.insert && b.anchor.is_some() => {
+                    if let Some(source) = self.before_mouse_copy.take() {
+                        self.register = Some(source);
+                    }
+                    if let Some(source) = &self.register {
+                        b.paste(source, true);
+                    } else {
+                        self.message = "Буфер IDE пуст".into();
+                    }
+                    return Ok(());
+                }
                 Ch(c @ ('<' | '>')) if !self.insert && b.anchor.is_some() => {
                     b.indent(self.settings.tab_size(), c == '<');
                     return Ok(());
@@ -878,7 +943,16 @@ impl App {
             if button == 0 {
                 self.log_mouse(&key)?;
             }
-            return self.mouse(x, y, button);
+            self.mouse(x, y, button)?;
+            if let Some((pos, time)) = last_click
+                && self.editor_drag == Some(pos)
+                && time.elapsed() <= std::time::Duration::from_millis(400)
+            {
+                self.editor_drag = None;
+                self.tabs[self.tab].select_word();
+                self.copy_mouse_selection();
+            }
+            return Ok(());
         }
         if key == Ctrl('q') {
             self.close(true, false);
@@ -1053,6 +1127,7 @@ impl App {
         let manual = matches!(key, Ctrl('n' | 'p'));
         let auto_pairs = self.settings.0["auto_pairs"] != false;
         let backwards = key == Ctrl('p');
+        let check_path = self.insert && (manual || matches!(key, Ch(_) | Back | Paste(_)));
         let suggest = self.insert
             && (manual || key == Back || matches!(key, Ch(c) if c.is_alphanumeric() || c == '_'));
         let member = self.insert && matches!(key, Ch('.' | ':'));
@@ -1112,17 +1187,24 @@ impl App {
             Ch('u') => b.undo(),
             Ctrl('r') => b.redo(),
             Ch('/') => return self.begin_search(false),
-            Ch(c @ ('n' | 'N')) if !b.find(c == 'N') => self.message = "Не найдено".into(),
+            Ch(c @ ('n' | 'N')) => {
+                if b.find(c == 'N') {
+                    return self.center_editor_cursor();
+                }
+                self.message = "Не найдено".into();
+            }
             _ => (),
         }
-        if suggest || member {
+        if check_path && let Some(path) = completion::path_context(b) {
+            self.completion = completion::Completion::files(b, path);
+        } else if suggest || member {
             self.lsp.complete(b, &self.settings, manual, backwards);
-        }
-        if suggest {
-            self.completion = completion::Completion::new(b, manual);
-            if backwards && let Some(menu) = &mut self.completion {
-                menu.selected = menu.items.len() - 1;
+            if suggest {
+                self.completion = completion::Completion::new(b, manual);
             }
+        }
+        if backwards && let Some(menu) = &mut self.completion {
+            menu.selected = menu.items.len() - 1;
         }
     }
     pub fn scroll(&mut self, n: isize) {
@@ -1137,6 +1219,10 @@ impl App {
         }
         let log = match self.panel {
             Some(Panel::Git) => &mut self.git.log,
+            Some(Panel::Docker) => {
+                self.docker.log.output.resume();
+                &mut self.docker.log
+            }
             Some(Panel::Debug) if !self.debug.paused => &mut self.log,
             Some(Panel::Help | Panel::Debug) => {
                 self.panel_scroll = self.panel_scroll.saturating_add_signed(-n);

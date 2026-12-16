@@ -79,7 +79,7 @@ enum DiskState {
 
 pub struct Buffer {
     analysis: std::cell::OnceCell<crate::analysis::Index>,
-    syntax: crate::syntax::Cache,
+    syntax: std::cell::RefCell<crate::syntax::Cache>,
     pub path: PathBuf,
     pub changed: std::time::Instant,
     pub last_save: Option<std::time::Instant>,
@@ -332,17 +332,21 @@ impl Buffer {
     }
 
     pub fn word_end(&mut self) {
+        (self.y, self.x) = self.word_end_position();
+    }
+
+    pub fn word_end_position(&self) -> Pos {
         for row in self.y..self.lines.len() {
             // Start past the cursor so another e advances to the next word.
             let start = if row == self.y { self.x + 1 } else { 0 };
             let mut chars = self.lines[row].chars().enumerate().skip(start);
             if let Some((x, c)) = chars.find(|(_, c)| !c.is_whitespace()) {
                 let class = word_class(c);
-                self.y = row;
-                self.x = x + chars.take_while(|&(_, ch)| word_class(ch) == class).count();
-                return;
+                let end = x + chars.take_while(|&(_, ch)| word_class(ch) == class).count();
+                return (row, end);
             }
         }
+        (self.y, self.x)
     }
 
     pub fn select_word(&mut self) {
@@ -380,7 +384,7 @@ impl Buffer {
     }
     fn swap(&mut self, c: Change) -> Change {
         self.analysis.take();
-        self.syntax.invalidate(c.start);
+        self.syntax.get_mut().invalidate(c.start);
         self.anchor = None;
         let count = c.old.len();
         let old = self.lines.splice(c.start..c.start + c.count, c.old);
@@ -549,19 +553,28 @@ impl Buffer {
     }
 
     pub fn replace_char(&mut self, c: char) {
+        self.replace_at_cursor(c.encode_utf8(&mut [0; 4]));
+    }
+
+    fn replace_at_cursor(&mut self, text: &str) {
         let ((start, left), (end, right)) = self.edit_bounds();
         if start == end && left == right && !matches!(self.anchor, Some(Selection::Lines(_))) {
             return;
         }
         let before = &self.lines[start][..left];
-        let line = format!("{before}{c}{}", &self.lines[end][right..]);
+        let mut lines: Vec<String> = text.split('\n').map(String::from).collect();
+        lines[0].insert_str(0, before);
+        lines
+            .last_mut()
+            .unwrap()
+            .push_str(&self.lines[end][right..]);
         let x = before.chars().count();
-        if start == end && line == self.lines[start] {
+        if lines == self.lines[start..=end] {
             self.anchor = None;
             self.go(start, x);
             return;
         }
-        self.replace(start, end - start + 1, vec![line], (start, x));
+        self.replace(start, end - start + 1, lines, (start, x));
     }
 
     pub fn toggle_case(&mut self) {
@@ -855,6 +868,9 @@ impl Buffer {
             Register::Text(s) if !below => return self.insert_at(self.x + 1, s),
             Register::Lines(s) | Register::Text(s) => s,
         };
+        if below && self.anchor.is_some() {
+            return self.replace_at_cursor(text);
+        }
         let row = self.y + 1;
         // The last empty entry represents a trailing newline. Keep it intact.
         let fill = below && row + 1 < self.lines.len() && self.lines[row].is_empty();
@@ -907,8 +923,14 @@ impl Buffer {
         }
         false
     }
-    pub fn syntax_at_top(&mut self) -> crate::syntax::State {
-        self.syntax.before(self.lang(), &self.lines, self.top)
+    pub fn syntax_at(&self, row: usize) -> crate::syntax::State {
+        self.syntax
+            .borrow_mut()
+            .before(self.lang(), &self.lines, row)
+    }
+
+    pub fn syntax_at_top(&self) -> crate::syntax::State {
+        self.syntax_at(self.top)
     }
 
     pub fn lang(&self) -> &'static str {

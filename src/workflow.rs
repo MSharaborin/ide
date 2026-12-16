@@ -466,6 +466,7 @@ impl App {
                 changed = true;
                 if i == self.tab {
                     self.editor_drag = None;
+                    self.last_editor_click = None;
                     self.completion = None;
                     if self.focus == Focus::Editor
                         && self.view == View::File
@@ -482,6 +483,7 @@ impl App {
 
     pub fn tick(&mut self) -> io::Result<bool> {
         let mut changed = self.poll_shell();
+        changed |= self.poll_docker();
         changed |= self.poll_open_files();
         changed |= self.poll_git()?;
         changed |= self.poll_search()?;

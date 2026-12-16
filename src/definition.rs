@@ -94,6 +94,7 @@ impl App {
             .get(target.row)
             .map_or(0, |line| column(line, target.col));
         b.go(target.row, col);
+        self.center_editor_cursor();
         self.jumps.push(from);
         if self.jumps.len() > 100 {
             self.jumps.remove(0);
@@ -110,6 +111,7 @@ impl App {
             .ok_or_else(|| io::Error::other("История переходов пуста"))?;
         self.open(&pos.path)?;
         self.tabs[self.tab].go(pos.row, pos.col);
+        self.center_editor_cursor();
         self.tree.reveal(&pos.path)
     }
 }

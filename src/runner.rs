@@ -17,8 +17,16 @@ pub struct Log {
     pub drag: Option<crate::log_selection::Drag>,
     pub output: crate::log_selection::Output,
     partial: bool,
+    max_bytes: Option<usize>,
 }
 impl Log {
+    pub fn with_limit(bytes: usize) -> Self {
+        Self {
+            max_bytes: Some(bytes),
+            ..Self::default()
+        }
+    }
+
     pub fn first_visible(&self, height: usize) -> usize {
         self.lines.len().saturating_sub(height + self.scroll)
     }
@@ -41,7 +49,8 @@ impl Log {
     fn push_lines(&mut self, s: &str, replacing_tail: bool) {
         self.partial = false;
         for (i, line) in s.lines().enumerate() {
-            let mut end = line.len().min(2 * 1024 * 1024);
+            let limit = self.max_bytes.unwrap_or(2 * 1024 * 1024);
+            let mut end = line.len().min(limit);
             while !line.is_char_boundary(end) {
                 end -= 1
             }
@@ -52,7 +61,7 @@ impl Log {
             {
                 self.scroll += 1
             }
-            while self.bytes > 2 * 1024 * 1024 || self.lines.len() > 5000 {
+            while self.bytes > limit || self.lines.len() > 5000 {
                 self.bytes -= self.lines.pop_front().unwrap().len();
                 self.output.discard_first_row();
                 if self.drag.as_mut().is_some_and(|d| !d.discard_first_row()) {
@@ -141,7 +150,7 @@ impl Job {
         thread::spawn(move || {
             let result = match mode {
                 Kind::Dap | Kind::LanguageServer => packets(out, &tx),
-                Kind::Run => stream(out, &tx),
+                Kind::Run => stream(out, |text| tx.send(Msg::Stream(text)).is_ok()),
                 Kind::Ruff
                 | Kind::Status
                 | Kind::Remotes
@@ -212,7 +221,7 @@ impl Drop for Job {
     }
 }
 // Keep incomplete UTF-8 characters across reads, but never wait for a newline.
-fn stream(mut input: impl Read, tx: &SyncSender<Msg>) -> io::Result<()> {
+pub fn stream(mut input: impl Read, mut send: impl FnMut(String) -> bool) -> io::Result<()> {
     let mut buf = [0; 8192];
     let mut carry = 0;
     loop {
@@ -238,13 +247,7 @@ fn stream(mut input: impl Read, tx: &SyncSender<Msg>) -> io::Result<()> {
         if n == 0 {
             start = total
         }
-        if start > 0
-            && tx
-                .send(Msg::Stream(
-                    String::from_utf8_lossy(&buf[..start]).into_owned(),
-                ))
-                .is_err()
-        {
+        if start > 0 && !send(String::from_utf8_lossy(&buf[..start]).into_owned()) {
             break;
         }
         if n == 0 {
