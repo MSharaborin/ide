@@ -9,6 +9,8 @@ use terminal::{columns, width};
 const BG: u8 = 234;
 const BAR: u8 = 235;
 const SELECT: u8 = 237;
+const RULER: u8 = 240;
+const RULER_BG: u8 = 238;
 const RED: u8 = 210;
 
 fn file_search_button(side: usize) -> &'static str {
@@ -31,12 +33,18 @@ fn path_tail(path: &str, limit: usize) -> String {
 
 pub(crate) struct Screen {
     pub(crate) data: String,
+    #[cfg(target_os = "macos")]
+    fonts: Option<fonts::Frame>,
     w: usize,
     h: usize,
     pub(crate) cursor: Option<(usize, usize)>,
 }
 impl Screen {
     pub(crate) fn at(&mut self, x: usize, y: usize, fg: u8, bg: u8) {
+        #[cfg(target_os = "macos")]
+        if let Some(frame) = &mut self.fonts {
+            frame.finish(&self.data);
+        }
         write!(
             self.data,
             "\x1b[{};{}H\x1b[38;5;{};48;5;{}m",
@@ -45,7 +53,11 @@ impl Screen {
             fg,
             bg
         )
-        .unwrap()
+        .unwrap();
+        #[cfg(target_os = "macos")]
+        if let Some(frame) = &mut self.fonts {
+            frame.start(self.data.len(), x, y, fg, bg);
+        }
     }
     fn text(&mut self, x: usize, y: usize, n: usize, fg: u8, bg: u8, s: &str) {
         if x >= self.w || y >= self.h || n == 0 {
@@ -137,6 +149,8 @@ impl App {
     pub fn draw(&mut self) -> io::Result<()> {
         let (w, h) = self.size;
         let mut s = Screen {
+            #[cfg(target_os = "macos")]
+            fonts: self.fonts.frame(w, h),
             data: "\x1b[?25l\x1b[0m\x1b[48;5;234m\x1b[2J".into(),
             w,
             h,
@@ -337,6 +351,10 @@ impl App {
             if !reading_help {
                 b.follow(height, w - code);
             }
+            // The first cell beyond the limit is measured from the start of the code.
+            let limit = self.settings.max_line_length();
+            let ruler =
+                (limit > 0 && (b.left..b.left + w - code).contains(&limit)).then_some(limit);
             let mut syntax = b.syntax_at_top();
             let analysis = (!self.insert && self.settings.0["highlight_unused"] != false)
                 .then(|| b.analysis());
@@ -421,6 +439,7 @@ impl App {
                 let mut col = 0;
                 let mut pos = 0;
                 let mut character = 0;
+                let mut guide = ruler;
                 let mut matches = b.query.iter().flat_map(|query| query.find_iter(line));
                 let mut selected = matches.next();
                 s.at(code, y, TEXT, bg);
@@ -436,7 +455,7 @@ impl App {
                                 selected = matches.next()
                             }
                             let active = selected.is_some_and(|m| m.start() <= pos);
-                            let colors =
+                            let mut colors =
                                 if selection.as_ref().is_some_and(|r| r.contains(&character)) {
                                     (TEXT, 24)
                                 } else if active {
@@ -448,6 +467,15 @@ impl App {
                                 } else {
                                     (color, bg)
                                 };
+                            // Never draw a line over a glyph or a selection/search highlight.
+                            if guide.is_some_and(|n| (col..col + size).contains(&n)) {
+                                if !matches!(colors.1, BG | BAR) {
+                                    guide = None;
+                                } else if !matches!(c, ' ' | '\t') {
+                                    colors.1 = RULER_BG;
+                                    guide = None;
+                                }
+                            }
                             if style != Some(colors) {
                                 s.at(code + col - b.left, y, colors.0, colors.1);
                                 style = Some(colors)
@@ -464,11 +492,19 @@ impl App {
                     }
                 };
                 syntax.spans(line, draw_token);
+                if let Some(n) = guide {
+                    s.text(code + n - b.left, y, 1, RULER, bg, "│");
+                }
                 if col >= b.left
                     && col < b.left + w - code
                     && selection.is_some_and(|r| r.contains(&character))
                 {
                     s.text(code + col - b.left, y, 1, TEXT, 24, " ");
+                }
+            }
+            if let Some(n) = ruler {
+                for y in 2 + b.lines.len().saturating_sub(b.top)..bottom {
+                    s.text(code + n - b.left, y, 1, RULER, BG, "│");
                 }
             }
             if self.focus == Focus::Editor {
@@ -497,10 +533,12 @@ impl App {
                         for (i, name) in menu.items.iter().enumerate().skip(first).take(count) {
                             let selected = i == menu.selected;
                             let bg = if selected { BLUE } else { SELECT };
-                            let keyword = syntax::keywords(b.lang()).contains(&name.as_str());
+                            let keyword =
+                                !menu.paths && syntax::keywords(b.lang()).contains(&name.as_str());
+                            let directory = menu.paths && name.ends_with('/');
                             let fg = if selected {
                                 BG
-                            } else if keyword {
+                            } else if keyword || directory {
                                 PURPLE
                             } else {
                                 CYAN
@@ -513,7 +551,11 @@ impl App {
                                 bg,
                                 &format!(
                                     " {} {}",
-                                    if i >= menu.local_count {
+                                    if directory {
+                                        "dir"
+                                    } else if menu.paths {
+                                        "file"
+                                    } else if i >= menu.local_count {
                                         "lsp"
                                     } else if keyword {
                                         "key"
@@ -556,9 +598,7 @@ impl App {
         if let Some(panel) = self.panel {
             self.draw_panel(&mut s, panel, bottom)
         }
-        let visual = self.focus == Focus::Editor
-            && self.view == View::File
-            && self.tabs.get(self.tab).is_some_and(|b| b.anchor.is_some());
+        let visual = self.editor_selection();
         let composing = self
             .prompt
             .as_ref()
@@ -594,8 +634,29 @@ impl App {
                 w - 9,
                 CYAN,
                 BAR,
-                "TERMINAL   Ctrl+] к коду   Ctrl+C прервать",
+                "TERMINAL   Ctrl+T к коду   Ctrl+C прервать",
             );
+        } else if self.docker_focused() {
+            let d = &self.docker;
+            let label = if d.logs_focused {
+                let count = d.log.lines.len();
+                let (row, col) = d.log.output_point();
+                format!(
+                    "{} · Логи {}/{} · столбец {}",
+                    d.context(),
+                    (row + 1).min(count),
+                    count,
+                    col + 1
+                )
+            } else {
+                format!(
+                    "{} · Контейнеры {} · {}",
+                    d.context(),
+                    d.containers.len(),
+                    d.selected().map_or("", |c| c.name())
+                )
+            };
+            s.text(9, h - 2, w - 9, CYAN, BAR, &label);
         } else if self.output_focused() {
             let (row, col) = self.log.output_point();
             let count = self.log.lines.len();
@@ -698,9 +759,11 @@ impl App {
             )
         }
         let hint = if self.shell_focused() {
-            " PgUp/Dn прокрутка   [■] завершить   × скрыть"
+            " Ctrl+Q / [■] завершить   × скрыть   PgUp/Dn прокрутка"
         } else if self.panel == Some(Panel::Terminal) && !self.insert {
             " Space t в терминал   Space T завершить   Esc скрыть   Space z размер"
+        } else if self.insert && self.completion.as_ref().is_some_and(|m| m.paths) {
+            " ↑ ↓ выбор   Tab/Enter вставить путь   Ctrl+E скрыть   Esc NORMAL"
         } else if self.completion.is_some() && self.insert {
             " ↑ ↓ выбор   Enter принять   Ctrl+E скрыть   Esc NORMAL"
         } else if self.panel == Some(Panel::Git) && self.focus != Focus::Panel {
@@ -708,9 +771,9 @@ impl App {
         } else if self.insert {
             " Shift+Enter перенос   Ctrl+N / Ctrl+P подсказки   Ctrl+/ комментарий   Shift+Tab отступ   Esc NORMAL"
         } else if visual && self.settings.0["surround_selection"] != false {
-            " r заменить   ~ регистр   () [] {} '' \"\" обрамить   y/Ctrl+C копировать   iw слово   d вырезать   < > отступ   Esc снять"
+            " P заменить из буфера   r символ   ~ регистр   () [] {} '' \"\" обрамить   y копировать   iw слово   d вырезать   Esc снять"
         } else if visual {
-            " r заменить   ~ регистр   y/Ctrl+C копировать   w/b/e по словам   iw слово   d вырезать   < > отступ   Esc снять"
+            " P заменить из буфера   r символ   ~ регистр   y/Ctrl+C копировать   iw слово   d вырезать   < > отступ   Esc снять"
         } else if reading_help {
             if w < 72 {
                 " ← → раздел   ↑ ↓ текст   PgUp/Dn   Esc назад"
@@ -721,6 +784,14 @@ impl App {
             " / поиск файла   S Source   T тесты   Space p v venv   v отметить   y копировать   p вставить   a файл   A папка   r имя   D удалить   Space h помощь"
         } else if self.panel == Some(Panel::Git) && self.focus == Focus::Panel {
             " f fetch  p pull  P push  c коммит  o открыть  s переключить  a stage  u unstage  i init/origin  0 все  1 Staged  2 Unstaged  3 Untracked  h история"
+        } else if self.docker_focused() {
+            if self.docker.logs_focused {
+                " Tab контейнеры   / поиск   n/N далее   v/V выделить   y копировать   G вниз   f поток   r обновить   Space D к коду"
+            } else {
+                " Enter открыть   Tab логи   r обновить   / поиск   n/N далее   f поток   gg/G начало/конец   Space D к коду"
+            }
+        } else if self.panel == Some(Panel::Docker) {
+            " Space D перейти в Docker   Esc закрыть   Space z размеры"
         } else if self.output_focused() {
             " / поиск  n/N совпадения  v/V выделить  y копировать  gg/G начало/конец  Space r o к коду  Esc закрыть"
         } else if self.focus == Focus::Panel
@@ -829,7 +900,11 @@ impl App {
                 h - 1,
                 BLUE,
                 BG,
-                " Space   t терминал   T завершить терминал   r запуск и OUTPUT   g Git   h помощь",
+                if self.settings.docker_enabled() {
+                    " Space   t терминал   T завершить терминал   D Docker   r запуск и OUTPUT   g Git   h помощь"
+                } else {
+                    " Space   t терминал   T завершить терминал   r запуск и OUTPUT   g Git   h помощь"
+                },
             );
         } else if self.prefix == " r" {
             s.line(h - 1, BLUE, BG, " Space r   r запуск   s стоп   o OUTPUT   Тесты · a все   f файл   t под курсором   l повторить");
@@ -846,6 +921,27 @@ impl App {
             s.line(h - 1, GOLD, BG, warning)
         } else {
             s.line(h - 1, DIM, BG, hint)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(warning) = &self.fonts.warning
+                && self.message.is_empty()
+                && self.prompt.is_none()
+                && self.search.is_none()
+                && self.prefix.is_empty()
+            {
+                s.line(h - 1, GOLD, BG, warning);
+            }
+            if let Some(frame) = s.fonts.take() {
+                self.fonts.draw(
+                    frame,
+                    &mut s.data,
+                    &mut s.cursor,
+                    (side, bottom),
+                    self.view,
+                    self.panel,
+                );
+            }
         }
         s.flush()
     }
@@ -1015,7 +1111,7 @@ impl App {
                     s.text(10, 0, s.w - 49, CYAN, SELECT, "  Поиск проектов…");
                     s.cursor = Some((12, 0));
                 }
-                " Введите название проекта   ↑ ↓ выбор   Enter открыть"
+                " Введите название проекта   ↑ ↓ выбор   Tab/Enter открыть"
             }
             Page::Recent(list) => {
                 let prefix = format!("  Projects  {}/{}  │ Поиск  ", menu.len(), list.total());
@@ -1028,7 +1124,7 @@ impl App {
                 } else {
                     s.text(0, top, w, DIM, SELECT, "  Ничего не найдено");
                 }
-                " ↑ ↓ выбор   Enter открыть   Ctrl+U очистить   ← меню   Esc закрыть"
+                " ↑ ↓ выбор   Tab/Enter открыть   Ctrl+U очистить   ← меню   Esc закрыть"
             }
             Page::Browse { dir, folders } => {
                 let prefix = "  Open project  │ Поиск / путь  ";
@@ -1039,7 +1135,7 @@ impl App {
                 s.text(0, 1, w, CYAN, SELECT, &label);
                 s.cursor = Some((columns(&label), 1));
                 s.line(s.h - 2, TEXT, BAR, &path_tail(&dir.to_string_lossy(), s.w));
-                " ↑ ↓ выбрать   Enter открыть   → войти в папку   Ctrl+U очистить   Esc закрыть"
+                " ↑ ↓ выбор   Tab в папку   Enter открыть   Ctrl+U очистить   Esc закрыть"
             }
         };
         for i in first..menu.len().min(first + count) {
@@ -1079,6 +1175,69 @@ impl App {
         for y in start..end {
             let fg = if self.resize.is_some() { CYAN } else { DIM };
             s.text(split - 1, y, 1, fg, BAR, if y == start { "↔" } else { "│" });
+        }
+    }
+
+    fn draw_docker(&mut self, s: &mut Screen, left: usize, y: usize, n: usize) {
+        use docker::Row;
+        self.draw_divider(s, left, y, y + n);
+        let d = &mut self.docker;
+        d.top = d
+            .top
+            .min(d.index)
+            .max((d.index + 1).saturating_sub(n))
+            .min(d.rows.len().saturating_sub(n));
+        if d.rows.is_empty() {
+            s.text(0, y, left - 1, DIM, BAR, " Контейнеры");
+        }
+        for (i, row) in d.rows.iter().enumerate().skip(d.top).take(n) {
+            let (fg, label) = match row {
+                Row::Project(name, count) => {
+                    let arrow = if d.collapsed.contains(name) {
+                        "▸"
+                    } else {
+                        "▾"
+                    };
+                    let title = if name.is_empty() {
+                        "Остальные"
+                    } else {
+                        name
+                    };
+                    (BLUE, format!(" {arrow} {title} ({count})"))
+                }
+                Row::Item(index) => {
+                    let c = &d.containers[*index];
+                    let fg = match c.state.as_str() {
+                        _ if c.status.contains("unhealthy") => RED,
+                        "running" if c.status.contains("starting") => GOLD,
+                        "running" => GREEN,
+                        "exited" | "dead" => RED,
+                        "paused" | "restarting" => GOLD,
+                        _ => DIM,
+                    };
+                    (fg, format!("  ● {}", c.name()))
+                }
+            };
+            s.text(
+                0,
+                y + i - d.top,
+                left - 1,
+                fg,
+                if i == d.index { SELECT } else { BAR },
+                &label,
+            );
+        }
+        let title = if !d.log.lines.is_empty() && !d.notice.is_empty() {
+            d.notice.clone()
+        } else if let Some(c) = d.selected() {
+            let mode = if d.live() { "LIVE" } else { "Логи" };
+            format!("{mode} · {} · {} · {}", c.name(), c.state, c.status)
+        } else {
+            format!("{} · Enter раскрыть или свернуть", d.context())
+        };
+        s.text(left + 1, y, s.w - left - 1, CYAN, BAR, &title);
+        if !d.notice.is_empty() && d.log.lines.is_empty() {
+            s.text(left + 1, y + 1, s.w - left - 1, GOLD, BG, &d.notice);
         }
     }
 
@@ -1194,7 +1353,15 @@ impl App {
             _ => {
                 let mut left = 0;
                 let (mut y, mut n) = (y, n);
-                let log = if p == Panel::Git {
+                let focused = self.focus == Focus::Panel
+                    && (p == Panel::Output || (p == Panel::Docker && self.docker.logs_focused));
+                let log = if p == Panel::Docker {
+                    left = self.dimension(Divider::Containers);
+                    self.draw_docker(s, left, y, n);
+                    y += 1;
+                    n -= 1;
+                    &mut self.docker.log
+                } else if p == Panel::Git {
                     left = self.dimension(Divider::Files);
                     use git::{Entry, Group};
                     let tree = &mut self.git.changes;
@@ -1275,12 +1442,11 @@ impl App {
                     &mut self.log
                 };
                 log.scroll = log.scroll.min(log.lines.len().saturating_sub(n));
-                let focused = p == Panel::Output && self.focus == Focus::Panel;
                 if focused && log.drag.is_none() {
-                    log.reveal_output(n, w - 1);
+                    log.reveal_output(n, w - left - 1);
                 }
                 let (row, col) = log.output_point();
-                let offset = if p == Panel::Output {
+                let offset = if matches!(p, Panel::Output | Panel::Docker) {
                     log.output.left
                 } else {
                     0
@@ -1299,8 +1465,8 @@ impl App {
                     let bg = if active { SELECT } else { BG };
                     s.text(left + 1, y + i, w - left - 1, color, bg, &line[byte..]);
                     if active {
-                        s.text(0, y + i, 1, CYAN, bg, "▸");
-                        s.cursor = Some((1 + col.saturating_sub(shift), y + i));
+                        s.text(left, y + i, 1, CYAN, bg, "▸");
+                        s.cursor = Some((left + 1 + col.saturating_sub(shift), y + i));
                     }
                     let highlight = if let Some(drag) = &log.drag {
                         drag.range(start + i, &line).map(|range| (range, false))
@@ -1342,7 +1508,14 @@ impl App {
         }
         if button == 64 || button == 65 {
             let delta = if button == 64 { -3 } else { 3 };
-            if self.panel == Some(Panel::Git)
+            if self.panel == Some(Panel::Docker)
+                && y > bottom
+                && y < h - 2
+                && x < self.dimension(Divider::Containers)
+            {
+                self.docker.logs_focused = false;
+                self.docker.step(delta);
+            } else if self.panel == Some(Panel::Git)
                 && y > bottom
                 && y < h - 2
                 && x < self.dimension(Divider::Files)
@@ -1406,6 +1579,7 @@ impl App {
                             Some(Panel::Git) => self.git_action(git::Action::Status)?,
                             Some(Panel::Help) => self.open_help(),
                             Some(Panel::Terminal) => self.open_shell(true)?,
+                            Some(Panel::Docker) => self.open_docker()?,
                             Some(other) => self.panel(other, true),
                         }
                         break;
@@ -1414,7 +1588,22 @@ impl App {
             }
         } else if y > bottom {
             self.focus = Focus::Panel;
-            if self.panel == Some(Panel::Help) && y == bottom + 1 && x < 20 {
+            if self.panel == Some(Panel::Docker) {
+                let split = self.dimension(Divider::Containers);
+                let d = &mut self.docker;
+                if x < split {
+                    d.logs_focused = false;
+                    let i = d.top + y - bottom - 1;
+                    if i < d.rows.len() {
+                        d.select(i);
+                        if matches!(d.rows[i], docker::Row::Project(..)) {
+                            d.activate()
+                        }
+                    }
+                } else {
+                    d.logs_focused = d.selected().is_some();
+                }
+            } else if self.panel == Some(Panel::Help) && y == bottom + 1 && x < 20 {
                 self.help_topic(x >= 10);
             } else if self.panel == Some(Panel::Git)
                 && !self.git.branch.is_empty()

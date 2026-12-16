@@ -4,6 +4,7 @@ pub(super) fn encode(key: Key, application: bool, bracketed: bool) -> Vec<u8> {
     use Key::*;
     let seq = match key {
         Ch(c) => return c.to_string().into_bytes(),
+        Ctrl(']') => "\x1d",
         Ctrl('/') => "\x1f",
         Ctrl(c) if c.is_ascii_alphabetic() => return vec![c as u8 & 31],
         Enter | ShiftEnter => "\r",

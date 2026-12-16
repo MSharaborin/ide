@@ -167,6 +167,7 @@ impl App {
         next.remember_project();
         *self = next;
         self.auto_shell();
+        self.auto_docker();
         Ok(())
     }
 
@@ -193,7 +194,7 @@ impl App {
                 menu.index = menu.index.saturating_sub(1);
                 self.menu = Some(menu)
             }
-            Down | Tab | Mouse(_, _, 65) => {
+            Down | Mouse(_, _, 65) => {
                 menu.index = (menu.index + 1).min(last);
                 self.menu = Some(menu)
             }
@@ -205,7 +206,7 @@ impl App {
             {
                 return Ok(());
             }
-            Mouse(_, _, 0) | Enter | Right => {
+            Mouse(_, _, 0) | Enter | Tab => {
                 if menu.len() == 0 {
                     self.menu = Some(menu);
                     return Ok(());

@@ -93,6 +93,13 @@ impl Settings {
             return Err(io::Error::other("settings.json · ожидается объект JSON"));
         }
         for key in [
+            "docker",
+            "fonts/docker",
+            "fonts",
+            "fonts/editor",
+            "fonts/explorer",
+            "fonts/git",
+            "fonts/terminal",
             "terminal",
             "lsp",
             "ruff",
@@ -114,6 +121,10 @@ impl Settings {
             }
         }
         for key in [
+            "docker/enabled",
+            "docker/auto_start",
+            "docker/group_by_compose",
+            "docker/follow_logs",
             "terminal/enabled",
             "terminal/auto_start",
             "terminal/activate_venv",
@@ -134,6 +145,52 @@ impl Settings {
                     "settings.json · {key} ожидает true или false"
                 )));
             }
+        }
+        for pane in DEFAULTS["fonts"].as_object().unwrap().keys() {
+            let font = &data["fonts"][pane];
+            if !font["family"].is_null()
+                && !font["family"]
+                    .as_str()
+                    .is_some_and(|s| !s.trim().is_empty())
+            {
+                return Err(io::Error::other(format!(
+                    "settings.json · fonts.{pane}.family ожидает имя шрифта или null"
+                )));
+            }
+            if !font["size"].is_null()
+                && !font["size"]
+                    .as_f64()
+                    .is_some_and(|n| (8.0..=20.0).contains(&n))
+            {
+                return Err(io::Error::other(format!(
+                    "settings.json · fonts.{pane}.size от 8 до 20 или null"
+                )));
+            }
+        }
+        let docker = &data["docker"];
+        for (key, max) in [
+            ("refresh_interval", 3600),
+            ("log_tail", 5000),
+            ("max_log_memory_mb", 32),
+        ] {
+            if docker
+                .get(key)
+                .is_some_and(|v| !v.as_u64().is_some_and(|n| (1..=max).contains(&n)))
+            {
+                return Err(io::Error::other(format!(
+                    "settings.json · docker.{key} от 1 до {max}"
+                )));
+            }
+        }
+        if !docker["socket"].is_null()
+            && !docker["socket"].as_str().is_some_and(|s| {
+                let path = s.strip_prefix("unix://").unwrap_or(s);
+                Path::new(path).is_absolute() && !s.contains(char::is_control)
+            })
+        {
+            return Err(io::Error::other(
+                "settings.json · docker.socket ожидает абсолютный путь или null",
+            ));
         }
         let term = &data["terminal"];
         if term
@@ -201,6 +258,13 @@ impl Settings {
             && !matches!(size.as_u64(), Some(1..=8))
         {
             return Err(io::Error::other("settings.json · tab_size от 1 до 8"));
+        }
+        if let Some(limit) = data.get("max_line_length")
+            && !matches!(limit.as_u64(), Some(0..=65535))
+        {
+            return Err(io::Error::other(
+                "settings.json · max_line_length ожидает целое число от 0 до 65535",
+            ));
         }
         for key in [
             "auto_pairs",
@@ -285,8 +349,18 @@ impl Settings {
         self.0["tab_size"].as_u64().unwrap_or(4) as usize
     }
 
+    pub fn max_line_length(&self) -> usize {
+        self.0["max_line_length"]
+            .as_u64()
+            .unwrap_or_else(|| DEFAULTS["max_line_length"].as_u64().unwrap()) as usize
+    }
+
     pub fn highlight_git(&self) -> bool {
         self.0["highlight_git"] != false
+    }
+
+    pub fn docker_enabled(&self) -> bool {
+        self.0["docker"]["enabled"] != false
     }
 
     pub fn git_color(&self, group: git::Group) -> u8 {
@@ -347,12 +421,27 @@ impl App {
             let latest = Settings::load(&file)?;
             let mut next = latest.0.clone();
             next["highlight_git"] = json!(latest.highlight_git());
+            next["max_line_length"] = json!(latest.max_line_length());
             next["surround_selection"] = json!(latest.0["surround_selection"] != false);
-            for key in ["lsp", "ruff", "tools", "git_colors", "terminal"] {
+            for key in [
+                "lsp",
+                "ruff",
+                "tools",
+                "git_colors",
+                "terminal",
+                "fonts",
+                "docker",
+            ] {
                 next[key] = latest.section(key);
             }
-            if next["layout"].get("terminal_height").is_none() {
-                next["layout"]["terminal_height"] = DEFAULTS["layout"]["terminal_height"].clone();
+            for key in [
+                "terminal_height",
+                "docker_height",
+                "docker_containers_width",
+            ] {
+                if next["layout"].get(key).is_none() {
+                    next["layout"][key] = DEFAULTS["layout"][key].clone();
+                }
             }
             if next != latest.0 {
                 Settings(next, None).write(&file, false)?;
@@ -431,6 +520,21 @@ impl App {
     fn apply_settings(&mut self, mut next: Settings) {
         next.1 = self.settings.1.take();
         let old = &self.settings.0;
+        if old["docker"] != next.0["docker"] {
+            self.docker = Default::default();
+        }
+        #[cfg(target_os = "macos")]
+        if old["fonts"] != next.0["fonts"]
+            || self.settings.docker_enabled() != next.docker_enabled()
+        {
+            let mut fonts = next.0["fonts"].clone();
+            if !next.docker_enabled()
+                && let Some(map) = fonts.as_object_mut()
+            {
+                map.remove("docker");
+            }
+            self.fonts = fonts::Renderer::new(&fonts);
+        }
         let reset_ruff =
             old["ruff"] != next.0["ruff"] || self.settings.tool("ruff") != next.tool("ruff");
         let before = self.settings.section("lsp");
@@ -457,6 +561,9 @@ impl App {
         let disable = self.settings.0["terminal"]["enabled"] != false
             && next.0["terminal"]["enabled"] == false;
         self.settings = next;
+        if !self.settings.docker_enabled() && self.panel == Some(Panel::Docker) {
+            self.close_panel();
+        }
         if disable && self.shell.is_some() {
             self.confirm_shell(shell::Action::Stop);
         }
@@ -488,6 +595,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn line_length_defaults_to_80_and_zero_hides_the_guide() {
+        assert_eq!(Settings::parse("{}").unwrap().max_line_length(), 80);
+        for n in [0, 1, 100, 120, 65535] {
+            let settings = Settings::parse(&json!({"max_line_length": n}).to_string()).unwrap();
+            assert_eq!(settings.max_line_length(), n);
+        }
+        for value in [
+            json!(-1),
+            json!(65536),
+            json!(80.5),
+            json!("80"),
+            json!(false),
+            Value::Null,
+        ] {
+            assert!(Settings::parse(&json!({"max_line_length": value}).to_string()).is_err());
+        }
+    }
+
+    #[test]
     fn git_colors_accept_palette_indices_and_fill_missing_defaults() {
         use git::Group::*;
         let settings = Settings::parse(r#"{"git_colors":{"staged":0,"unstaged":255}}"#).unwrap();
@@ -508,6 +634,19 @@ mod tests {
         for input in [
             "[]",
             r#"{"layout": 1}"#,
+            r#"{"docker":false}"#,
+            r#"{"docker":{"enabled":1}}"#,
+            r#"{"docker":{"follow_logs":"true"}}"#,
+            r#"{"docker":{"socket":"tcp://example.org"}}"#,
+            r#"{"docker":{"log_tail":0}}"#,
+            r#"{"docker":{"max_log_memory_mb":-1}}"#,
+            r#"{"docker":{"refresh_interval":0}}"#,
+            r#"{"fonts": []}"#,
+            r#"{"fonts": {"editor": 17}}"#,
+            r#"{"fonts": {"git": {"size": 21}}}"#,
+            r#"{"fonts": {"editor": {"size": 7}}}"#,
+            r#"{"fonts": {"terminal": {"family": "  "}}}"#,
+            r#"{"fonts": {"explorer": {"size": "14"}}}"#,
             r#"{"git_colors": "red"}"#,
             r#"{"git_colors": {"untracked": -1}}"#,
             r#"{"git_colors": {"unstaged": 256}}"#,

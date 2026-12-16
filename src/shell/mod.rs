@@ -182,8 +182,12 @@ impl App {
 
     pub fn shell_key(&mut self, key: Key) -> io::Result<()> {
         use Key::*;
-        if key == Ctrl(']') {
+        if key == Ctrl('t') {
             self.editor_focus();
+            return Ok(());
+        }
+        if key == Ctrl('q') {
+            self.confirm_shell(Action::Stop);
             return Ok(());
         }
         if let Mouse(x, y, b) = key {

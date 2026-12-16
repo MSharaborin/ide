@@ -5,12 +5,34 @@ pub struct Completion {
     pub items: Vec<String>,
     pub selected: usize,
     pub local_count: usize,
+    pub paths: bool,
     prefix: String,
     pub area: Option<(usize, usize, usize, usize, usize)>,
 }
 
 fn ident(c: char) -> bool {
     c == '_' || c.is_alphanumeric()
+}
+
+pub fn path_context(b: &Buffer) -> Option<&str> {
+    let (before, after) = b.line().split_at(editor::byte(b.line(), b.x));
+    // Each ../ also contains ./, so only start at a token boundary.
+    let (start, prev) = before.rmatch_indices("./").find_map(|(i, _)| {
+        let start = if before[..i].ends_with('.') { i - 1 } else { i };
+        let prev = before[..start].chars().next_back();
+        prev.is_none_or(|c| c.is_whitespace() || "\"'`([{=:,".contains(c))
+            .then_some((start, prev))
+    })?;
+    let path = &before[start..];
+    if after.starts_with(|c: char| !c.is_whitespace() && !"\"'`)]}>,;".contains(c)) {
+        return None;
+    }
+    // Inside quotes a path can include spaces, but must end at the closing quote.
+    match prev {
+        Some(quote @ ('"' | '\'' | '`')) => (!path.contains(quote)).then_some(path),
+        _ if path.contains(|c: char| c.is_whitespace() || "\"'`)]}>,;".contains(c)) => None,
+        _ => Some(path),
+    }
 }
 
 fn context(b: &Buffer) -> Option<(&str, &str)> {
@@ -20,11 +42,7 @@ fn context(b: &Buffer) -> Option<(&str, &str)> {
     if prefix.starts_with(char::is_numeric) || b.line()[at..].starts_with(ident) {
         return None;
     }
-    let mut in_code = true;
-    syntax::spans(b.lang(), before, |_, color| {
-        in_code = !matches!(color, syntax::DIM | syntax::GREEN)
-    });
-    in_code.then_some((before, prefix))
+    b.syntax_at(b.y).in_code(before).then_some((before, prefix))
 }
 
 pub fn wants_server(b: &Buffer, manual: bool) -> bool {
@@ -35,6 +53,47 @@ pub fn wants_server(b: &Buffer, manual: bool) -> bool {
 }
 
 impl Completion {
+    pub fn files(b: &Buffer, path: &str) -> Option<Self> {
+        let (dir, prefix) = path.rsplit_once('/')?;
+        let entries = fs::read_dir(b.path.parent()?.join(dir)).ok()?;
+        let mut items = Vec::new();
+        for entry in entries.flatten() {
+            let Ok(mut name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if !name.starts_with(prefix)
+                || (name.starts_with('.') && !prefix.starts_with('.'))
+                || name.contains(char::is_control)
+            {
+                continue;
+            }
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() || (kind.is_symlink() && entry.path().is_dir()) {
+                name.push('/');
+            } else if name == prefix {
+                continue;
+            }
+            items.push(name);
+            if items.len() == 96 {
+                break;
+            }
+        }
+        if items.is_empty() {
+            return None;
+        }
+        items.sort_unstable_by(|a, b| b.ends_with('/').cmp(&a.ends_with('/')).then(a.cmp(b)));
+        Some(Self {
+            local_count: items.len(),
+            items,
+            paths: true,
+            selected: 0,
+            prefix: prefix.to_owned(),
+            area: None,
+        })
+    }
+
     pub fn new(b: &Buffer, manual: bool) -> Option<Self> {
         let keywords = syntax::keywords(b.lang());
         if keywords.is_empty() {
@@ -50,7 +109,8 @@ impl Completion {
         let mut exact = keywords.contains(&prefix);
         // Prefer nearby identifiers and bound the work done on each keystroke.
         let mut budget = 256 * 1024usize;
-        let mut scan = |line: &str| {
+        let mut scan = |row: usize| {
+            let line = &b.lines[row];
             if line.len() >= budget {
                 budget = 0;
                 return;
@@ -59,7 +119,13 @@ impl Completion {
             if !line.contains(prefix) {
                 return;
             }
-            syntax::spans(b.lang(), line, |token, color| {
+            // Scan the whole line so the text following an f-string field stays literal.
+            let mut end = 0;
+            b.syntax_at(row).spans(line, |token, color| {
+                end += token.len();
+                if row == b.y && end == at {
+                    return;
+                }
                 if names.len() < 96
                     && token.starts_with(prefix)
                     && token.starts_with(|c: char| c == '_' || c.is_alphabetic())
@@ -74,14 +140,13 @@ impl Completion {
                 }
             });
         };
-        scan(&before[..before.len() - prefix.len()]);
-        scan(&b.line()[at..]);
+        scan(b.y);
         for distance in 1..=b.lines.len().min(2048) {
             if let Some(row) = b.y.checked_sub(distance) {
-                scan(&b.lines[row]);
+                scan(row);
             }
-            if let Some(line) = b.lines.get(b.y + distance) {
-                scan(line);
+            if b.y + distance < b.lines.len() {
+                scan(b.y + distance);
             }
         }
         if exact && !manual {
@@ -99,6 +164,7 @@ impl Completion {
         }
         Some(Self {
             local_count: items.len(),
+            paths: false,
             items,
             selected: 0,
             prefix: prefix.to_owned(),
@@ -121,7 +187,8 @@ impl App {
             Up | Ctrl('p') => menu.selected = (menu.selected + count - 1) % count,
             Down | Ctrl('n') => menu.selected = (menu.selected + 1) % count,
             Ctrl('e') => return true,
-            Enter | Ctrl('y') | Mouse(_, _, 0) => {
+            Tab if !menu.paths => return false,
+            Tab | Enter | Ctrl('y') | Mouse(_, _, 0) => {
                 if let Mouse(x, y, _) = *key {
                     let Some((left, top, width, height, first)) = menu.area else {
                         return false;
@@ -132,12 +199,20 @@ impl App {
                     menu.selected = first + y - top;
                 }
                 let rest = &menu.items[menu.selected][menu.prefix.len()..];
-                self.tabs[self.tab].insert(rest);
+                let b = &mut self.tabs[self.tab];
+                b.insert(rest);
+                if menu.paths
+                    && rest.ends_with('/')
+                    && let Some(path) = path_context(b)
+                {
+                    self.completion = Completion::files(b, path);
+                }
                 return true;
             }
             _ => return false,
         }
         if matches!(key, Ctrl('p' | 'n'))
+            && !menu.paths
             && !self.lsp.waiting()
             && menu.local_count == menu.items.len()
         {
@@ -149,6 +224,9 @@ impl App {
     }
 
     pub fn merge_completion(&mut self, result: &serde_json::Value, backwards: bool) -> bool {
+        if self.completion.as_ref().is_some_and(|menu| menu.paths) {
+            return false;
+        }
         let Some(items) = result.as_array().or_else(|| result["items"].as_array()) else {
             return false;
         };
@@ -197,6 +275,7 @@ impl App {
         } else {
             self.completion = Some(Completion {
                 local_count: 0,
+                paths: false,
                 selected: if backwards { extra.len() - 1 } else { 0 },
                 items: extra,
                 prefix: prefix.into(),

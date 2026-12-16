@@ -641,6 +641,100 @@ fn literal_file_search_wraps_in_both_directions() {
 }
 
 #[test]
+fn search_centers_in_the_visible_editor_and_stops_at_the_first_line() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("search.txt");
+    fs::write(
+        &path,
+        format!("hit{}hit{}hit", "\n".repeat(40), "\n".repeat(6)),
+    )
+    .unwrap();
+    let mut app = App::new(dir.path().into()).unwrap();
+    app.open(&path).unwrap();
+    app.size = (100, 30);
+    app.panel(Panel::Output, false);
+    app.settings.0["layout"]["output_height"] = 10.into();
+    app.begin_search(false);
+    app.handle(Key::Paste("hit".into())).unwrap();
+    let (top, _, _) = app.search.as_ref().unwrap().layout(app.size.1);
+    app.handle(Key::Mouse(5, top + 1, 0)).unwrap();
+    let position = |app: &App| (app.tabs[0].y, app.tabs[0].top);
+    assert_eq!(position(&app), (40, 32)); // 16 visible rows
+    app.handle(Key::Ch('n')).unwrap();
+    assert_eq!(position(&app), (46, 38));
+    app.close_panel();
+    app.handle(Key::Ch('N')).unwrap();
+    assert_eq!(position(&app), (40, 27)); // 26 visible rows
+    app.handle(Key::Ch('N')).unwrap();
+    assert_eq!(position(&app), (0, 0));
+}
+
+#[test]
+fn definition_centers_in_the_same_file_with_output_open() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("demo.rs");
+    fs::write(
+        &path,
+        format!("fn main() {{ run(); }}{}fn run() {{}}", "\n".repeat(60)),
+    )
+    .unwrap();
+    let mut app = App::new(dir.path().into()).unwrap();
+    app.open(&path).unwrap();
+    app.tabs[0].go(0, 12);
+    app.size = (100, 30);
+    app.panel(Panel::Output, false);
+    app.settings.0["layout"]["output_height"] = 10.into();
+    app.follow_definition(&json!([{
+        "targetUri": definition::uri(&path),
+        "targetSelectionRange": {"start": {"line": 60, "character": 3}}
+    }]))
+    .unwrap();
+    let b = &app.tabs[app.tab];
+    assert_eq!((b.y, b.x, b.top), (60, 3, 52));
+    app.handle(Key::Ctrl('o')).unwrap();
+    let b = &app.tabs[0];
+    assert_eq!((b.y, b.x, b.top), (0, 12, 0));
+    app.tabs[0].go(60, 3);
+    app.follow_definition(&json!({
+        "uri": definition::uri(&path),
+        "range": {"start": {"line": 0, "character": 3}}
+    }))
+    .unwrap();
+    app.close_panel();
+    app.handle(Key::Ctrl('o')).unwrap();
+    let b = &app.tabs[0];
+    assert_eq!((b.y, b.x, b.top), (60, 3, 47));
+}
+
+#[test]
+fn class_and_struct_jumps_center_in_both_directions() {
+    let dir = tempdir().unwrap();
+    for (name, first, second) in [
+        ("types.py", "class First: pass", "class Second: pass"),
+        ("types.rs", "struct First;", "struct Second;"),
+    ] {
+        let path = dir.path().join(name);
+        fs::write(
+            &path,
+            format!("{}{first}{}{second}", "\n".repeat(40), "\n".repeat(32)),
+        )
+        .unwrap();
+        let mut app = App::new(dir.path().into()).unwrap();
+        app.open(&path).unwrap();
+        app.size = (100, 30);
+        app.panel(Panel::Output, false);
+        app.settings.0["layout"]["output_height"] = 10.into();
+        for (keys, row) in [("]c", 40), ("]c", 72), ("[c", 40)] {
+            for c in keys.chars() {
+                app.handle(Key::Ch(c)).unwrap();
+            }
+            let b = &app.tabs[0];
+            assert_eq!((b.y, b.x, b.top), (row, 0, row - 8), "{name} {keys}");
+        }
+    }
+}
+
+#[test]
 fn copy_does_not_replace_existing_files_or_follow_links() {
     let dir = tempdir().unwrap();
     let root = dir.path();
@@ -888,6 +982,160 @@ fn completion_filters_language_and_non_code() {
 }
 
 #[test]
+fn python_completion_distinguishes_f_string_fields_from_text() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("demo.py");
+    fs::write(&path, "результат = 42\n").unwrap();
+    let mut b = Buffer::load(&path).unwrap();
+    b.go(1, 0);
+    for (before, after) in [
+        (r#"f"Result: {ре"#, r#"} режим""#),
+        ("Fr'{{режим}} {ре", ""),
+        ("rf'{obj[ре", "]}'"),
+        ("F'{value:>{ре", "}}'"),
+        (r#"f"{f'{ре"#, r#"}'}""#),
+        ("f'''text\n{ре", "}'''"),
+    ] {
+        b.insert(&format!("{before}{after}"));
+        b.go(b.y, before.split('\n').next_back().unwrap().chars().count());
+        let menu = completion::Completion::new(&b, false).unwrap();
+        assert_eq!(menu.items, ["результат"], "{before}");
+        b.undo();
+    }
+    for text in [
+        r#""{ре"#,
+        r#"f"ре"#,
+        "f'{{ре",
+        "f'{value} ре",
+        "f'{value:ре",
+        "f'{data[\"ре",
+        "# f'{ре",
+        "f'''text\nре",
+    ] {
+        b.insert(text);
+        assert!(completion::Completion::new(&b, true).is_none(), "{text}");
+        assert!(!completion::wants_server(&b, true), "{text}");
+        b.undo();
+    }
+    b.insert("f'{результат.");
+    assert!(completion::wants_server(&b, false));
+}
+
+#[test]
+fn python_f_string_colors_expressions_and_preserves_every_character() {
+    use syntax::{BLUE, CYAN, DIM, GOLD, GREEN, PURPLE, TEXT};
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("demo.py");
+    let line = r#"f"Итог {{raw}} {count!r} {total:{width}.2f} {len({'k': items[1:]}) if ok else 0}" # end"#;
+    fs::write(&path, line).unwrap();
+    let b = Buffer::load(&path).unwrap();
+    let mut spans = Vec::new();
+    b.syntax_at_top().spans(b.line(), |s, c| spans.push((s, c)));
+    assert_eq!(spans.iter().map(|(s, _)| *s).collect::<String>(), line);
+    for pair in [
+        (r#"f"Итог {{raw}} "#, GREEN),
+        ("{", CYAN),
+        ("count", TEXT),
+        ("total", TEXT),
+        ("width", TEXT),
+        (".2f", GREEN),
+        ("len", BLUE),
+        ("items", TEXT),
+        ("1", GOLD),
+        ("if", PURPLE),
+        ("ok", TEXT),
+        ("else", PURPLE),
+        ("# end", DIM),
+    ] {
+        assert!(spans.contains(&pair), "{pair:?} in {spans:?}");
+    }
+}
+
+#[test]
+fn path_completion_is_relative_to_the_edited_file_and_accepts_mouse() {
+    let dir = tempdir().unwrap();
+    let sub = dir.path().join("docs");
+    fs::create_dir(&sub).unwrap();
+    fs::write(dir.path().join("file-root.jpg"), "").unwrap();
+    fs::write(sub.join("filename.jpg"), [0xff, 0xd8]).unwrap();
+    fs::write(sub.join(".hidden"), "").unwrap();
+    let path = sub.join("page.md");
+    fs::write(&path, "![image](./fi)").unwrap();
+    let mut app = App::new(dir.path().into()).unwrap();
+    app.open(&path).unwrap();
+    app.tabs[0].go(0, 13);
+    app.handle(Key::Ch('i')).unwrap();
+    app.handle(Key::Ctrl('n')).unwrap();
+    assert!(!app.merge_completion(&json!([{"label":"filter"}]), false));
+    let menu = app.completion.as_mut().unwrap();
+    assert_eq!(menu.items, ["filename.jpg"]);
+    menu.area = Some((10, 4, 20, 1, 0));
+    app.handle(Key::Mouse(11, 4, 0)).unwrap();
+    assert_eq!(app.tabs[0].line(), "![image](./filename.jpg)");
+    assert!(app.completion.is_none());
+    app.handle(Key::Back).unwrap();
+    assert!(app.completion.is_some());
+    app.handle(Key::Ctrl('e')).unwrap();
+    assert!(app.completion.is_none());
+    assert!(app.insert);
+}
+
+#[test]
+fn path_completion_stops_at_boundaries() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("demo.py");
+    fs::write(&path, "").unwrap();
+    let mut b = Buffer::load(&path).unwrap();
+    for (line, expected) in [
+        ("./", Some("./")),
+        ("../", Some("../")),
+        ("../../", Some("../../")),
+        (
+            "image = '../../../my files/фо",
+            Some("../../../my files/фо"),
+        ),
+        ("![image](../../img/p", Some("../../img/p")),
+        ("./assets/../icons/", Some("./assets/../icons/")),
+        ("'../first' + '../../second", Some("../../second")),
+        (".../", None),
+        ("obj../", None),
+        ("https://example.org/../../", None),
+        ("image = './my files/фо'", None),
+        ("image = './my files/фо", Some("./my files/фо")),
+        ("image = './foo' + number", None),
+        ("./photo.jpg other", None),
+        ("https://example.org/./", None),
+        ("obj./", None),
+    ] {
+        b.lines[0] = line.into();
+        b.x = b.len();
+        assert_eq!(completion::path_context(&b), expected, "{line}");
+    }
+    b.lines[0] = "./filename.jpg".into();
+    b.x = 4;
+    assert!(completion::path_context(&b).is_none());
+}
+
+#[test]
+fn separate_clicks_do_not_select_a_word() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("demo.txt");
+    fs::write(&path, "word()").unwrap();
+    let mut app = App::new(dir.path().into()).unwrap();
+    app.open(&path).unwrap();
+    let x = app.layout().0 + 8;
+    app.handle(Key::Mouse(x, 2, 0)).unwrap();
+    app.handle(Key::Release(x, 2)).unwrap();
+    app.last_editor_click.as_mut().unwrap().1 -= Duration::from_secs(1);
+    app.handle(Key::Mouse(x, 2, 0)).unwrap();
+    assert!(app.tabs[0].anchor.is_none());
+    app.handle(Key::Release(x, 2)).unwrap();
+    app.handle(Key::Mouse(x + 1, 2, 0)).unwrap();
+    assert!(app.tabs[0].anchor.is_none());
+    assert!(app.register.is_none());
+}
+
+#[test]
 fn words_follow_identifiers_punctuation_and_line_breaks() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("demo.rs");
@@ -987,6 +1235,104 @@ fn word_end_selects_name_without_parentheses_and_pastes_below() {
         app.handle(Key::Ch(c)).unwrap();
     }
     assert_eq!(app.tabs[0].line(), "()");
+}
+
+#[test]
+fn de_cuts_through_word_end_as_one_undoable_edit() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("demo.py");
+    fs::write(&path, "life() имя_2!\n  next()\n").unwrap();
+    let mut app = App::new(dir.path().into()).unwrap();
+    app.open(&path).unwrap();
+    for (x, cut, remaining) in [
+        (0, "life", "() имя_2!"),
+        (1, "ife", "l() имя_2!"),
+        (4, "()", "life имя_2!"),
+        (6, " имя_2", "life()!"),
+        (8, "мя_2", "life() и!"),
+        (12, "!\n  next", "life() имя_2()"),
+    ] {
+        app.tabs[0].go(0, x);
+        app.handle(Key::Ch('d')).unwrap();
+        app.handle(Key::Ch('e')).unwrap();
+        assert_eq!(app.tabs[0].line(), remaining);
+        assert!(matches!(&app.register, Some(editor::Register::Text(s)) if s == cut));
+        assert!(app.tabs[0].anchor.is_none());
+        app.handle(Key::Ch('u')).unwrap();
+        assert_eq!((app.tabs[0].y, app.tabs[0].x), (0, x));
+        assert!(!app.tabs[0].dirty());
+    }
+    for c in "Gde".chars() {
+        app.handle(Key::Ch(c)).unwrap();
+    }
+    assert!(!app.tabs[0].dirty());
+    assert!(matches!(&app.register, Some(editor::Register::Text(s)) if s == "!\n  next"));
+}
+
+#[test]
+fn visual_shift_p_replaces_a_word_and_keeps_the_source_for_repeated_paste() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("demo.py");
+    fs::write(&path, "имя old() other!\nnext\n").unwrap();
+    let mut app = App::new(dir.path().into()).unwrap();
+    app.open(&path).unwrap();
+    for c in "viwywviwP".chars() {
+        app.handle(Key::Ch(c)).unwrap();
+    }
+    let b = &app.tabs[0];
+    assert_eq!(b.lines, ["имя имя() other!", "next", ""]);
+    assert_eq!((b.y, b.x, b.anchor), (0, 4, None));
+    for c in "wwviwP".chars() {
+        app.handle(Key::Ch(c)).unwrap();
+    }
+    assert_eq!(app.tabs[0].line(), "имя имя() имя!");
+    app.handle(Key::Ch('u')).unwrap();
+    assert_eq!(app.tabs[0].line(), "имя имя() other!");
+    app.handle(Key::Ctrl('r')).unwrap();
+    assert_eq!(app.tabs[0].line(), "имя имя() имя!");
+}
+
+#[test]
+fn visual_shift_p_replaces_reversed_multiline_and_line_selections_in_one_edit() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("demo.txt");
+    let original = "до abc\r\ndef после\r\nlast\r\n";
+    fs::write(&path, original).unwrap();
+    let mut app = App::new(dir.path().into()).unwrap();
+    app.open(&path).unwrap();
+    app.tabs[0].points.insert(2);
+    app.tabs[0].go(0, 3);
+    app.tabs[0].anchor = Some(Selection::Text(1, 2));
+    app.register = Some(editor::Register::Text("界\nдва\nтри".into()));
+    app.handle(Key::Ch('P')).unwrap();
+    let b = &mut app.tabs[0];
+    assert_eq!(b.lines, ["до 界", "два", "три после", "last", ""]);
+    assert!(b.points.contains(&3));
+    b.undo();
+    assert!(!b.dirty() && b.points.contains(&2));
+    app.register = Some(editor::Register::Lines("замена".into()));
+    for c in "VjP".chars() {
+        app.handle(Key::Ch(c)).unwrap();
+    }
+    let b = &mut app.tabs[0];
+    assert_eq!(b.lines, ["замена", "last", ""]);
+    assert!(b.points.contains(&1));
+    b.save().unwrap();
+    assert_eq!(fs::read_to_string(path).unwrap(), "замена\r\nlast\r\n");
+}
+
+#[test]
+fn visual_shift_p_with_an_empty_register_leaves_the_selection_intact() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("demo.txt");
+    fs::write(&path, "text").unwrap();
+    let mut app = App::new(dir.path().into()).unwrap();
+    app.open(&path).unwrap();
+    for c in "veP".chars() {
+        app.handle(Key::Ch(c)).unwrap();
+    }
+    assert_eq!(app.tabs[0].selected_columns(0), Some(0..=3));
+    assert!(!app.tabs[0].dirty());
 }
 
 #[test]
@@ -1120,6 +1466,26 @@ fn project_replacement_confirm_conflict_and_dirty_buffers() {
     a.tabs[0].undo();
     assert_eq!(a.tabs[0].line(), "old old");
     assert!(a.tabs[0].dirty());
+}
+
+#[test]
+fn python_unused_names_count_f_string_code_but_not_escaped_braces_or_format_text() {
+    let source = r#"def render():
+    amount = 2
+    width = 8
+    label = "price"
+    hidden = 1
+    precision = 3
+    item = {}
+    threshold = 0
+    return RF"""{{hidden}} {label=}
+        {amount:{width}.{precision}f}
+        {item['hidden'] if amount >= threshold else None}
+    """"#;
+    let lines = source.lines().map(String::from).collect::<Vec<_>>();
+    let warnings = analysis::index("Python", &lines).unused;
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(&lines[4][warnings[&4][0].span.clone()], "hidden");
 }
 
 #[test]

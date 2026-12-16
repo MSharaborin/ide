@@ -1,4 +1,5 @@
 pub mod database;
+pub mod python;
 mod yaml;
 
 pub const TEXT: u8 = 189;
@@ -30,6 +31,7 @@ pub fn keywords(lang: &str) -> &'static [&'static str] {
 #[derive(Clone, PartialEq, Eq)]
 pub enum State {
     Plain(&'static str),
+    Python(python::Python),
     Yaml(yaml::Yaml),
     Database(database::Query),
 }
@@ -37,6 +39,7 @@ pub enum State {
 impl State {
     fn new(lang: &'static str) -> Self {
         match lang {
+            "Python" => Self::Python(python::Python::default()),
             "YAML" => Self::Yaml(yaml::Yaml::default()),
             "SQL" | "PostgreSQL" | "MongoDB" => {
                 Self::Database(database::Query::new(lang == "MongoDB"))
@@ -48,9 +51,21 @@ impl State {
     pub fn spans<'a>(&mut self, line: &'a str, emit: impl FnMut(&'a str, u8)) {
         match self {
             Self::Plain(lang) => plain_spans(lang, line, emit),
+            Self::Python(python) => {
+                python.spans(line, emit);
+            }
             Self::Yaml(yaml) => yaml.spans(line, emit),
             Self::Database(query) => query.spans(line, emit),
         }
+    }
+
+    pub fn in_code(&mut self, before: &str) -> bool {
+        if let Self::Python(python) = self {
+            return python.spans(before, |_, _| {});
+        }
+        let mut code = true;
+        self.spans(before, |_, color| code = !matches!(color, DIM | GREEN));
+        code
     }
 }
 
@@ -89,10 +104,6 @@ impl Cache {
     }
 }
 
-pub fn spans<'a>(lang: &'static str, s: &'a str, emit: impl FnMut(&'a str, u8)) {
-    State::new(lang).spans(s, emit);
-}
-
 fn plain_spans<'a>(lang: &str, mut s: &'a str, mut emit: impl FnMut(&'a str, u8)) {
     if lang == "Text" {
         emit(s, TEXT);
@@ -110,58 +121,61 @@ fn plain_spans<'a>(lang: &str, mut s: &'a str, mut emit: impl FnMut(&'a str, u8)
         return;
     }
     while !s.is_empty() {
-        if lang == "Rust" && s.starts_with("//")
-            || matches!(lang, "Python" | "TOML") && s.starts_with('#')
-        {
+        if lang == "Rust" && s.starts_with("//") || lang == "TOML" && s.starts_with('#') {
             emit(s, DIM);
             break;
         }
-        let c = s.chars().next().unwrap();
-        let mut end = c.len_utf8();
-        let color = if c == '"' || c == '\'' {
-            let mut escaped = false;
-            for ch in s[end..].chars() {
-                end += ch.len_utf8();
-                if ch == c && !escaped {
-                    break;
-                }
-                escaped = ch == '\\' && !escaped
-            }
-            if s[end..].trim_start().starts_with(':') {
-                CYAN
-            } else {
-                GREEN
-            }
-        } else if c.is_alphanumeric() || c == '_' {
-            for ch in s[end..]
-                .chars()
-                .take_while(|v| v.is_alphanumeric() || *v == '_')
-            {
-                end += ch.len_utf8()
-            }
-            let word = &s[..end];
-            if c.is_numeric()
-                || matches!(
-                    word,
-                    "true" | "false" | "null" | "True" | "False" | "None" | "self" | "Self"
-                )
-            {
-                GOLD
-            } else if keywords(lang).contains(&word) {
-                PURPLE
-            } else if s[end..].starts_with(['(', '!']) {
-                BLUE
-            } else if c.is_uppercase() || lang == "TOML" {
-                CYAN
-            } else {
-                TEXT
-            }
-        } else if "+-/*=<>!&|%".contains(c) {
-            CYAN
-        } else {
-            TEXT
-        };
+        let (end, color) = code_token(lang, s);
         emit(&s[..end], color);
         s = &s[end..];
     }
+}
+
+fn code_token(lang: &str, s: &str) -> (usize, u8) {
+    let c = s.chars().next().unwrap();
+    let mut end = c.len_utf8();
+    let color = if c == '"' || c == '\'' {
+        let mut escaped = false;
+        for ch in s[end..].chars() {
+            end += ch.len_utf8();
+            if ch == c && !escaped {
+                break;
+            }
+            escaped = ch == '\\' && !escaped
+        }
+        if s[end..].trim_start().starts_with(':') {
+            CYAN
+        } else {
+            GREEN
+        }
+    } else if c.is_alphanumeric() || c == '_' {
+        for ch in s[end..]
+            .chars()
+            .take_while(|v| v.is_alphanumeric() || *v == '_')
+        {
+            end += ch.len_utf8()
+        }
+        let word = &s[..end];
+        if c.is_numeric()
+            || matches!(
+                word,
+                "true" | "false" | "null" | "True" | "False" | "None" | "self" | "Self"
+            )
+        {
+            GOLD
+        } else if keywords(lang).contains(&word) {
+            PURPLE
+        } else if s[end..].starts_with('(') || lang != "Python" && s[end..].starts_with('!') {
+            BLUE
+        } else if c.is_uppercase() || lang == "TOML" {
+            CYAN
+        } else {
+            TEXT
+        }
+    } else if "+-/*=<>!&|%".contains(c) {
+        CYAN
+    } else {
+        TEXT
+    };
+    (end, color)
 }

@@ -43,7 +43,7 @@ def server():
             send(id=req['id'], result={'items': [{'label': 'local_value'}, {'label': 'lookup'}]})
         elif method == 'textDocument/definition':
             send(id=req['id'], result={'uri': (Path.cwd() / 'other.py').as_uri(),
-                                        'range': {'start': {'line': 0, 'character': 4}}})
+                                        'range': {'start': {'line': 60, 'character': 4}}})
 
 
 def pid(s, name):
@@ -65,7 +65,7 @@ def simulated(root, settings):
     wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{Path(__file__).resolve()}" "$@"\n')
     wrapper.chmod(0o755)
     (root/'demo.py').write_text('local_value = 1\nobj\n')
-    (root/'other.py').write_text('def answer(): pass\n')
+    (root/'other.py').write_text('\n' * 60 + 'def answer(): pass\n')
     (root/'note.md').write_text('test\n')
     config = {'lsp': {'idle_timeout': 1}, 'tools': {'ty': str(wrapper)},
               'projects': {str(root.resolve()): {'source_roots': ['src']}},
@@ -92,6 +92,8 @@ def simulated(root, settings):
         s.send('\x1bgd')
         s.wait('Определение · Ctrl+O назад')
         s.wait('def answer()')
+        # In a 36-row terminal the editor spans rows 3–34.
+        assert b'\x1b[19;44H\x1b[?25h' in s.screen
         assert pid(s, 'ty') == first
         s.send(':q\r:q!\r')
         assert pid(s, 'ty') == first

@@ -92,12 +92,16 @@ class Session:
 def test(root, what):
     settings = root.parent / '.config/ide/settings.json'
     # Measure the standalone editor and exercise the built-in analysis in isolation.
-    if what in ('memory', 'shell', 'code-tools', 'external-edit', 'test-python', 'test-rust'):
+    if what in ('memory', 'shell', 'ruler', 'code-tools', 'external-edit', 'test-python', 'test-rust'):
         settings.parent.mkdir(parents=True)
         settings.write_text(json.dumps({'lsp': {'enabled': False}, 'ruff': {'on_save': False}}))
     if what == 'settings':
         settings.parent.mkdir(parents=True)
         settings.with_name('config.toml').write_text('tab_size = 2\n')
+    if what == 'docker':
+        settings.parent.mkdir(parents=True)
+        config = {'docker': {'socket': str(root.parent/'absent.sock')}, 'lsp': {'enabled': False}}
+        settings.write_text(json.dumps(config))
     def drag(x, y, to_x, to_y):
         return f'\x1b[<0;{x};{y}M\x1b[<32;{to_x};{to_y}M\x1b[<0;{to_x};{to_y}m'
     (root/'src').mkdir(exist_ok=True)
@@ -188,6 +192,11 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
         settings.write_text(json.dumps({'lsp': {'enabled': False},
                                         'tools': {'debugpy_adapter': str(adapter)}}))
     extra_env = {}
+    if what == 'fonts':
+        settings.parent.mkdir(parents=True)
+        settings.write_text(json.dumps({'fonts': {'editor': {'family': 'Menlo', 'size': 12}},
+                                        'lsp': {'enabled': False}}))
+        extra_env.update(TERM_PROGRAM='iTerm.app')
     if what == 'test-python':
         extra_env['PYTEST_DISABLE_PLUGIN_AUTOLOAD'] = '1'
         env = root.parent / 'test-env'
@@ -268,13 +277,15 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
             s.send('echo cargo test $((21+21))\r')
             s.wait('cargo test 42')
             s.send('sleep 30\r')
+            s.send('\x1d')
+            s.wait('Ctrl+T к коду')
             s.send('\x03')
             s.send("printf '\\033[2J\\033[Hcopy-me\\n'\r")
             s.wait('copy-me')
             s.send(drag(1, 21, 7, 21))
             s.wait("Скопировано в буфер обмена")
             assert clipboard.read_text() == 'copy-me'
-            s.send('\x1d')
+            s.send('\x14')
             s.wait('NORMAL')
             s.send('\x1b')
             assert 'myshell>' not in s.read(.05)
@@ -284,18 +295,18 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
             s.wait('myshell>')
             s.send('echo $$ >again.pid\r')
             assert pid('again.pid') == shell
-            s.send('\x1b[93;5u z\x1b[A\r')
+            s.send('\x1b[116;5u z\x1b[A\r')
             s.wait('Размеры сохранены')
             assert json.loads(settings.read_text())['layout']['terminal_height'] == 16
             s.send(' tstty size\r')
             s.wait('15 124')
             s.send('sleep 60 &\recho $! >bg.pid\r')
             bg = pid('bg.pid')
-            s.send('\x1d:restart\r')
+            s.send('\x14:restart\r')
             s.wait('Завершить терминал')
             s.send("n t/bin/sh -c 'echo $$ >fg.pid; exec sleep 60'\r")
             fg = pid('fg.pid')
-            for keys in ['\x1d T', ':qa!\r', ' o\rsrc\r']:
+            for keys in ['\x14 T', ':qa!\r', ' o\rsrc\r']:
                 s.send(keys)
                 s.wait('Завершить терминал')
                 s.send('n')
@@ -311,6 +322,23 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
             s.wait('Завершить терминал')
             s.send('\x1b[<0;113;36M\x1b[<0;113;36m')
             s.wait('Терминал остановлен')
+            s.send(' t')
+            s.wait('myshell>')
+            s.send("echo $$ >hotkey.pid; /bin/sh -c 'echo $$ >child.pid; exec sleep 60'\r")
+            shell, child = pid('hotkey.pid'), pid('child.pid')
+            s.send('\x11')
+            s.wait('Завершить терминал')
+            s.send('n')
+            s.wait('Ctrl+Q / [■]')
+            for process in [shell, child]:
+                os.kill(process, 0)
+            s.send('\x1b[113;5u')
+            s.wait('Завершить терминал')
+            s.send('y')
+            s.wait('Терминал остановлен')
+            s.wait('NORMAL')
+            gone(child)
+            gone(shell)
             s.send(' t')
             s.wait('myshell>')
             s.send('\x04')
@@ -330,7 +358,7 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
             assert 'myshell>' not in s.read(.05)
             s.send(' techo $$ >reused.pid\r')
             assert idle == pid('reused.pid')
-            s.send('\x1d')
+            s.send('\x14')
         elif what == 'test-python':
             s.send(' rl')
             s.wait('ещё не запускали тесты')
@@ -467,6 +495,27 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
             assert clipboard.read_text() == 'life()'
             clipboard.unlink()
             s.send(drag(40, 3, 40, 3))
+            assert not clipboard.exists()
+            click = '\x1b[<0;42;4M\x1b[<0;42;4m'
+            s.send(click * 2)
+            s.wait('VISUAL')
+            assert clipboard.read_text() == 'привет'
+            s.send('\x1b[<0;41;3M\x1b[<0;41;3m' * 2)
+            s.wait('VISUAL')
+            assert clipboard.read_text() == 'life'
+            # Mouse auto-copy still updates macOS. P uses the previous IDE text.
+            for select in [drag(45, 4, 40, 4), click * 2]:
+                s.send(select)
+                s.wait('VISUAL')
+                assert clipboard.read_text() == 'привет'
+                s.send('P\x13')
+                s.wait('NORMAL')
+                assert file.read_text() == 'life()\nlife мир\n界abc\n'
+                s.send('u\x13')
+                assert file.read_text() == 'life()\nпривет мир\n界abc\n'
+            s.send('\x1b')
+            clipboard.unlink()
+            s.send('\x1b[<0;60;3M\x1b[<0;60;3m' * 2)
             assert not clipboard.exists()
             s.send(drag(43, 3, 40, 3))
             s.wait('VISUAL')
@@ -712,6 +761,18 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
             s.wait('Ничего не найдено')
             s.send('\x1b')
             assert 'черновик' not in (root/'src/кириллица.py').read_text()
+            (root/'long.txt').write_text('line\n' * 60 + 'needle\n' + 'line\n' * 42 + 'needle')
+            s.send(' fgneedle\r')
+            s.wait('long.txt ×')
+            s.wait('61:1')
+            # Rows 3–34 contain the code in our 36-row terminal.
+            assert b'\x1b[19;40H\x1b[?25h' in s.screen
+            s.send('n')
+            s.wait('104:1')
+            assert b'\x1b[19;40H\x1b[?25h' in s.screen
+            s.send('N')
+            s.wait('61:1')
+            assert b'\x1b[19;40H\x1b[?25h' in s.screen
         elif what == 'explorer-search':
             for name in ['src/один', 'src/два', 'target']:
                 folder = root/name
@@ -787,6 +848,8 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
             s.wait('file-9.py')
             saved = json.loads(history.read_text())
             assert len(saved) == 33 and saved[:2] == [paths[9], paths[31]]
+            s.send(' owork-27\t')
+            s.wait('file-27.py')
         elif what == 'projects':
             click = lambda row: f'\x1b[<0;4;{row}M\x1b[<0;4;{row}m'
             other = root / 'другой проект'
@@ -797,6 +860,12 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
             s.wait('Поиск / путь')
             s.wait('▸ другой проект')
             assert '▸ src' not in s.read(.02).split('Поиск / путь')[-1]
+            s.send('\x1b[C')
+            assert '▸ другой проект' in s.read(.02)
+            s.send('\t')
+            s.wait('(другой проект)')
+            s.send('\x1b o\t')
+            s.wait('Tab в папку')
             s.send('\x1b')
             s.send(click(1))
             s.wait('Open project')
@@ -891,6 +960,144 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
             s = Session(root)
             s.wait('FILES')
             assert 'demo.py ×' not in s.read(.02)
+        elif what == 'fonts':
+            def images():
+                import base64
+                tiles = re.findall(rb'\x1b\[(\d+);(\d+)H\x1b\]1337;File=inline=1;'
+                                   rb'width=(\d+);height=(\d+);preserveAspectRatio=0:([^\x07]+)\x07',
+                                   s.screen)
+                result = {}
+                for y, x, cols, rows, payload in tiles:
+                    png = base64.b64decode(payload, validate=True)
+                    assert png.startswith(b'\x89PNG\r\n\x1a\n')
+                    assert int.from_bytes(png[16:20], 'big') == int(cols)*20
+                    assert int.from_bytes(png[20:24], 'big') == int(rows)*40
+                    result[int(x), int(y)] = png
+                return result
+
+            def rendered(keys, expected):
+                s.screen = b''
+                s.send(keys)
+                end = time.monotonic() + 6
+                while time.monotonic() < end:
+                    if expected.encode() in s.screen and b'\x1b[?2026l' in s.screen:
+                        return
+                    s.read(.03)
+                raise AssertionError((expected, s.screen[:140], s.screen[-90:]))
+
+            rendered(' ffdemo.py\r', 'number')
+            before = images()
+            assert (32, 3) in before and (1, 2) not in before
+            config = json.loads(settings.read_text())
+            config['fonts'].update(editor={'size': 18}, explorer={'family': 'Monaco'})
+            settings.write_text(json.dumps(config))
+            rendered(':reload\r', 'Настройки загружены')
+            after = images()
+            assert (1, 2) in after and after[32, 3] != before[32, 3]
+            rendered(drag(40, 3, 45, 3), 'Скопировано в буфер обмена')
+            assert clipboard.read_text() == 'number'
+            config['fonts'] = {}
+            settings.write_text(json.dumps(config))
+            s.send('\x1b:reload\r', .5)
+            s.wait('Настройки загружены')
+            assert b'\x1b]1337;' not in s.screen
+            s.send(':settings\r')
+            assert set(json.loads(settings.read_text())['fonts']) == {'editor','explorer','git','terminal','docker'}
+        elif what == 'docker':
+            s.send(' ffdemo.py\r D')
+            s.wait('DOCKER')
+            s.wait('Docker недоступен')
+            s.send('r')
+            s.wait('Повторить')
+            s.send(' D')
+            s.wait('NORMAL')
+            s.send(' D')
+            s.wait('PANEL')
+            s.send(drag(32, 21, 40, 21))
+            s.wait('Размеры сохранены')
+            config = json.loads(settings.read_text())
+            assert config['layout']['docker_containers_width'] == 40
+            config['docker'].update(enabled=False, auto_start=True)
+            settings.write_text(json.dumps(config))
+            s.send(':reload\r')
+            s.wait('Настройки загружены')
+            assert 'DOCKER' not in s.read(.02) and 'OUTPUT' not in s.read(.02)
+            s.send(' ro')
+            s.wait('OUTPUT')
+            assert 'DOCKER' not in s.read(.02)
+            # The former Docker tab is now part of the resize handle.
+            s.send(drag(54, 23, 54, 20))
+            s.wait('Размеры сохранены')
+            config = json.loads(settings.read_text())
+            assert config['layout']['output_height'] == 15
+            s.send(':docker\r')
+            s.wait('Docker выключен')
+            assert 'DOCKER' not in s.read(.02)
+            config['docker'].update(enabled=True, auto_start=False)
+            settings.write_text(json.dumps(config))
+            s.send(':reload\r')
+            s.wait('DOCKER')
+            s.send('\x1b[<0;54;20M\x1b[<0;54;20m')
+            s.wait('Docker недоступен')
+            s.send(' h')
+            s.wait('Первые шаги')
+            config['docker']['enabled'] = False
+            settings.write_text(json.dumps(config))
+            s.send(':reload\r\x1b')
+            s.wait('NORMAL')
+            assert 'DOCKER' not in s.read(.02)
+            s.send(':settings\r')
+            config = json.loads(settings.read_text())
+            assert config['docker']['enabled'] is False
+            assert config['docker']['log_tail'] == 200
+            s.send('gg/"enabled": false\r' + 'l'*11 + 'xxxxxitrue\x1b\x13')
+            s.wait('Сохранено')
+            assert json.loads(settings.read_text())['docker']['enabled'] is True
+            s.send(' ro')
+            s.wait('DOCKER')
+            s.send(' D D')
+            s.wait('Docker недоступен')
+            s.send('gg/"enabled": true\r' + 'l'*11 + 'xxxxifalse\x1b\x13')
+            s.wait('Сохранено')
+            assert json.loads(settings.read_text())['docker']['enabled'] is False
+            assert 'DOCKER' not in s.read(.02) and 'OUTPUT' not in s.read(.02)
+        elif what == 'ruler':
+            file = root/'demo.py'
+            original = '\t界abCD\n123456界9\n\t\tq\n' + 'v'*90 + '\n' + 'z'*110
+            file.write_text(original)
+            s.send(' ffdemo.py\r')
+            s.wait('Python  UTF-8')
+            # Code starts in terminal column 40. An old settings file uses 80.
+            def guide(row, column):
+                return f'\x1b[{row};{column}H\x1b[38;5;240;48;5;234m│'.encode()
+            assert guide(8, 120) in s.screen
+            s.send(':settings\r')
+            assert json.loads(settings.read_text())['max_line_length'] == 80
+            s.send(':s/"max_line_length": 80/"max_line_length": 7/f\r\x13')
+            s.wait('Сохранено')
+            assert json.loads(settings.read_text())['max_line_length'] == 7
+            s.send(' q')
+            s.wait('Python  UTF-8')
+            assert guide(8, 47) in s.screen and guide(5, 47) in s.screen
+            assert b'\x1b[3;47H\x1b[38;5;189;48;5;238mb' in s.screen
+            assert re.search(rb'\x1b\[4;46H\x1b\[38;5;\d+;48;5;238m' + '界'.encode(), s.screen)
+            s.send('lllv')
+            assert b'\x1b[3;47H\x1b[38;5;189;48;5;24mb' in s.screen
+            s.send('\x1b/ab\r')
+            assert b'48;5;215mab' in s.screen
+            s.send('\x1bjjj$')
+            assert guide(8, 41) in s.screen
+            s.send('G$')
+            assert b'38;5;240;' not in s.screen
+            s.send('gg')
+            assert guide(8, 47) in s.screen
+            config = json.loads(settings.read_text())
+            config['max_line_length'] = 0
+            settings.write_text(json.dumps(config))
+            s.send(':reload\r')
+            s.wait('Настройки загружены')
+            assert b'38;5;240;' not in s.screen and b'48;5;238m' not in s.screen
+            assert file.read_text() == original
         elif what == 'settings':
             assert json.loads(settings.read_text())['tab_size'] == 2
             s.send(' ffdemo.py\ri\t#\x1b:w\r')
@@ -967,6 +1174,7 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
             s.wait('Space f f')
             s.send('\x1b[F')
             s.wait(':layout-reset')
+            s.wait('max_line_length')
             s.wait('"sidebar_width": 30')
             s.wait('"debug_variables_width": 45')
             s.wait('debugpy_adapter')
@@ -1121,6 +1329,10 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
             assert file.read_text() == 'life()\nlife\nnext\n'
             s.send('u\x13')
             assert file.read_text() == 'life()\nnext\n'
+            s.send('0de\x13')
+            assert file.read_text() == '()\nnext\n'
+            s.send('u\x13')
+            assert file.read_text() == 'life()\nnext\n'
             s.send('0ve\x1b[57:40;2;40u\x13')
             s.wait('Сохранено')
             assert file.read_text() == '(life)()\nnext\n'
@@ -1194,6 +1406,13 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
             s.wait('key return')
             s.send('\x19\x1b:w\r')
             assert (root/'demo.py').read_text().endswith('number = return')
+            s.send('of"Result: {nu')
+            s.wait('var number')
+            s.send('\r}"\x1b:w\r')
+            s.wait('Сохранено')
+            assert (root/'demo.py').read_text().endswith('f"Result: {number}"')
+            assert re.search(rb'38;5;150;48;5;235mf"Result: ', s.screen)
+            assert re.search(rb'38;5;189;48;5;235mnumber', s.screen)
             s.send(' ffmain.rs\rGile')
             s.wait('key let')
             s.send('\r res')
@@ -1209,6 +1428,30 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
             s.wait('var number')
             s.send('\r;\x1b:w\r')
             assert (root/'src/main.rs').read_text().endswith('let result = number;')
+            assets = root/'src/assets'
+            assets.mkdir()
+            (assets/'фото 1.jpg').write_bytes(b'\xff\xd8')
+            (assets/'other.png').touch()
+            s.send('o"./')
+            s.wait('dir assets/')
+            s.send('\t')
+            s.wait('file other.png')
+            s.send('фо')
+            s.wait('file фото 1.jpg')
+            s.send('\r\x1b:w\r')
+            assert (root/'src/main.rs').read_text().endswith('"./assets/фото 1.jpg"')
+            s.send('o"../')
+            s.wait('file demo.py')
+            s.send('dem\t\x1b:w\r')
+            assert (root/'src/main.rs').read_text().endswith('"../demo.py"')
+            (root.parent/'pictures').mkdir()
+            (root.parent/'pictures/верх.jpg').touch()
+            s.send('o"../../')
+            s.wait('dir pictures/')
+            s.send('pic\t')
+            s.wait('file верх.jpg')
+            s.send('\r\x1b:w\r')
+            assert (root/'src/main.rs').read_text().endswith('"../../pictures/верх.jpg"')
         elif what == 'edit':
             s.send(' ffде')
             s.send('\x1b')
@@ -1609,7 +1852,8 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
 
 
 if __name__ == '__main__':
-    for what in (sys.argv[1:] or ['memory','shell','projects','sessions','project-search','text-search','explorer-search','file-copy','settings','resize','help','code-tools','yaml','database','words','external-edit','editor-copy','line-edit','auto-pairs','completion','edit','mouse','tabs','tab-search','no-git','git-init','git-preview','git-review','git-explorer','git-tree','git-commit','log-copy','python-project','python-dap','python-tty','python-steps','rust']):
+    fonts = ['fonts'] if sys.platform == 'darwin' and not {'TMUX', 'STY'}.intersection(os.environ) else []
+    for what in (sys.argv[1:] or ['memory','shell','projects','sessions','project-search','text-search','explorer-search','file-copy','settings','ruler','docker',*fonts,'resize','help','code-tools','yaml','database','words','external-edit','editor-copy','line-edit','auto-pairs','completion','edit','mouse','tabs','tab-search','no-git','git-init','git-preview','git-review','git-explorer','git-tree','git-commit','log-copy','python-project','python-dap','python-tty','python-steps','rust']):
         with tempfile.TemporaryDirectory() as d:
             project = Path(d) / 'project'
             project.mkdir()

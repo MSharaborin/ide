@@ -6,6 +6,7 @@ pub enum Divider {
     Sidebar,
     Diff,
     Files,
+    Containers,
     Variables,
     Bottom(Panel),
 }
@@ -17,9 +18,11 @@ impl Divider {
             Sidebar => "sidebar_width",
             Diff => "diff_left_width",
             Files => "git_files_width",
+            Containers => "docker_containers_width",
             Variables => "debug_variables_width",
             Bottom(Panel::Output) => "output_height",
             Bottom(Panel::Git) => "git_height",
+            Bottom(Panel::Docker) => "docker_height",
             Bottom(Panel::Debug) => "debug_height",
             Bottom(Panel::Terminal) => "terminal_height",
             Bottom(Panel::Help) => "help_height",
@@ -32,8 +35,10 @@ impl Divider {
             Sidebar => (14, (w / 4).clamp(16, 35), w - 26),
             Diff => (20, w / 2, w - 20),
             Files => (14, w / 3, w - 14),
+            Containers => (14, 32, w - 20),
             Variables => (12, w / 2, w - 12),
             Bottom(Panel::Terminal) => (4, 15, h - 6),
+            Bottom(Panel::Docker) => (4, 16, h - 6),
             Bottom(Panel::Help) => (4, h - 5, h - 5),
             Bottom(Panel::Output) => (4, h / 3, h - 6),
             Bottom(_) => (4, h - h / 2 - 2, h - 6),
@@ -69,6 +74,7 @@ impl App {
     fn inner_divider(&self) -> Option<Divider> {
         match self.panel {
             Some(Panel::Git) => Some(Files),
+            Some(Panel::Docker) => Some(Containers),
             Some(Panel::Debug) if self.debug.paused => Some(Variables),
             _ => None,
         }
@@ -86,7 +92,8 @@ impl App {
     pub fn panel_tabs(&self) -> Vec<(Option<Panel>, &'static str, usize)> {
         use Panel::*;
         let git = self.panel == Some(Git);
-        let narrow = self.size.0 < if git { 70 } else { 60 };
+        let docker = self.settings.docker_enabled();
+        let narrow = self.size.0 < (if git { 70 } else { 60 }) + if docker { 10 } else { 0 };
         let mut tabs = if narrow {
             vec![
                 (Some(Output), " OUT", 6),
@@ -111,6 +118,13 @@ impl App {
             tabs.extend([(Some(Help), " HELP", 6), (Some(Terminal), " TERM", 7)]);
         } else {
             tabs.extend([(Some(Help), " HELP", 10), (Some(Terminal), " TERMINAL", 10)]);
+        }
+        if docker {
+            tabs.push(if narrow {
+                (Some(Docker), " DOCK", 7)
+            } else {
+                (Some(Docker), " DOCKER", 9)
+            });
         }
         tabs
     }
@@ -172,6 +186,7 @@ impl App {
                 Sidebar => "Дерево",
                 Diff => "Diff",
                 Files => "Git",
+                Containers => "Docker",
                 Variables => "Locals",
                 _ => unreachable!(),
             };

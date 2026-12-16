@@ -155,7 +155,7 @@ impl Log {
         let (row, col) = self.output_point();
         let count = self.lines.len();
         if count == 0 {
-            return Err(io::Error::other("OUTPUT пуст"));
+            return Err(io::Error::other("Журнал пуст"));
         }
         // Scan only as far as the next hit, wrapping once for repeated searches.
         for step in 0..count + usize::from(!first) {
@@ -189,7 +189,7 @@ impl Log {
             }
         }
         self.output.hit = None;
-        Err(io::Error::other("В OUTPUT ничего не найдено"))
+        Err(io::Error::other("В журнале ничего не найдено"))
     }
 }
 
@@ -200,12 +200,26 @@ impl App {
 
     pub fn output_key(&mut self, key: &Key) -> io::Result<bool> {
         use Key::*;
+        let docker = self.panel == Some(Panel::Docker);
         if matches!(key, Ch('/') | Ctrl('f')) {
-            self.ask(Ask::OutputSearch, "Поиск OUTPUT /", vec![]);
+            if docker {
+                self.ask(Ask::DockerLogSearch, "Поиск логов /", vec![]);
+            } else {
+                self.ask(Ask::OutputSearch, "Поиск OUTPUT /", vec![]);
+            }
             return Ok(true);
         }
-        let page = self.dimension(Divider::Bottom(Panel::Output)) - 1;
-        let log = &mut self.log;
+        let (page, log) = if docker {
+            (
+                self.dimension(Divider::Bottom(Panel::Docker)) - 2,
+                &mut self.docker.log,
+            )
+        } else {
+            (
+                self.dimension(Divider::Bottom(Panel::Output)) - 1,
+                &mut self.log,
+            )
+        };
         let Some(last) = log.lines.len().checked_sub(1) else {
             return Ok(false);
         };
