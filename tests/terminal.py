@@ -18,6 +18,13 @@ BIN = Path(__file__).resolve().parents[1] / 'target/release/ide'
 ESC = re.compile(rb'\x1b\[[?0-9;]*[a-zA-Z]')
 
 
+def sgr(color):
+    if isinstance(color, int):
+        return f'5;{color}'
+    r, g, b = bytes.fromhex(color[1:])
+    return f'2;{r};{g};{b}'
+
+
 class Session:
     def __init__(self, path, controlling=False, extra_env=None):
         self.controlling = controlling
@@ -92,7 +99,7 @@ class Session:
 def test(root, what):
     settings = root.parent / '.config/ide/settings.json'
     # Measure the standalone editor and exercise the built-in analysis in isolation.
-    if what in ('memory', 'shell', 'ruler', 'code-tools', 'external-edit', 'test-python', 'test-rust'):
+    if what in ('memory', 'shell', 'ruler', 'scrollbar', 'code-tools', 'external-edit', 'test-python', 'test-rust'):
         settings.parent.mkdir(parents=True)
         settings.write_text(json.dumps({'lsp': {'enabled': False}, 'ruff': {'on_save': False}}))
     if what == 'settings':
@@ -124,6 +131,32 @@ def test(root, what):
         (root/'src/actions.rs').write_text('pub fn hello() {}\n')
     if what == 'git-preview':
         subprocess.run(['git', 'init', '-q', root], check=True)
+    if what == 'git-services':
+        def repo(where, *args):
+            return subprocess.check_output(
+                ['git', '-c', 'user.name=Test', '-c', 'user.email=test@example.com',
+                 '-c', 'commit.gpgSign=false', '-c', 'core.hooksPath=/dev/null', *args],
+                cwd=where, text=True).strip()
+        service = root.parent/'physical service'
+        service.mkdir()
+        (root/'.gitignore').write_text('links/\nservices/\n')
+        for folder, branch in [(root, 'main'), (service, 'feature/api')]:
+            repo(folder, 'init', '-q', '-b', branch)
+            (folder/'same.txt').write_text(f'{branch} base\n')
+            repo(folder, 'add', '.')
+            repo(folder, 'commit', '-qm', f'{branch} baseline')
+            (folder/'same.txt').write_text(f'{branch} changed\n')
+        (service/'new.txt').write_text('new\n')
+        repo(service, 'branch', 'other-branch')
+        (root/'links').mkdir()
+        (root/'links/api').symlink_to('../../physical service')
+        (root/'links/duplicate').symlink_to(service)
+        (root/'links/loop').symlink_to(root)
+        (root/'links/missing').symlink_to('absent')
+        repo(service, 'worktree', 'add', '-q', '-b', 'worker', str(root/'services/tasks'))
+        assert (root/'services/tasks/.git').is_file()
+        (root/'services/tasks/worker.txt').write_text('staged\n')
+        repo(root/'services/tasks', 'add', 'worker.txt')
     if what in ('git-review', 'git-tree', 'git-commit', 'git-explorer'):
         def git(*args):
             subprocess.run(['git', '-c', 'user.name=Test', '-c', 'user.email=test@example.com',
@@ -1061,6 +1094,94 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
             s.wait('Сохранено')
             assert json.loads(settings.read_text())['docker']['enabled'] is False
             assert 'DOCKER' not in s.read(.02) and 'OUTPUT' not in s.read(.02)
+        elif what == 'paging':
+            (root/'pages.txt').write_text('\n'.join(f'line{i:03}' for i in range(1, 86)))
+            s.send(' ffpages.txt\r')
+            s.wait('line032')
+            up, down = '\x1b[5~', '\x1b[6~'
+            s.send('ll' + down)
+            s.wait('33:3')
+            assert 'line033' in s.read(.02) and 'line032' not in s.read(.02)
+            assert b'\x1b[3;42H\x1b[?25h' in s.screen
+            s.send('v' + up)
+            s.wait('VISUAL')
+            s.wait('1:3')
+            s.send('\x1bi\x1b[6;1~')
+            s.wait('INSERT')
+            s.wait('33:3')
+            s.send('\x1b[5;1~\x1b')
+            s.wait('1:3')
+            # With OUTPUT open, the 36-row terminal has 20 rows of code.
+            s.send(' ro ro' + down)
+            s.wait('21:3')
+            assert 'line021' in s.read(.02) and 'line020' not in s.read(.02)
+            s.send(' ro' + up)
+            s.wait('PANEL')
+            assert 'line021' in s.read(.02) and 'line020' not in s.read(.02)
+            s.send(' ro' + up)
+            s.wait('1:3')
+        elif what == 'scrollbar':
+            cursor, track, change = '#87AFFF', '#4E4E4E', '#FFAF5F'
+            file = root/'demo.py'
+            file.write_text('\n'.join(f'value_{i} = 1' for i in range(94)))
+            s.send(' ffdemo.py\r')
+            s.wait('Python  UTF-8')
+            def cell(row, fg, glyph, bg=234, x=38):
+                return f'\x1b[{row};{x}H\x1b[38;{sgr(fg)};48;{sgr(bg)}m{glyph}'.encode()
+            assert cell(3, cursor, '█') in s.screen
+            assert cell(34, track, '│') in s.screen
+            s.send(drag(38, 3, 38, 34))
+            s.wait('94:1')
+            assert cell(34, cursor, '█') in s.screen
+            s.send('\x1b[<0;38;13M\x1b[<0;38;13m')
+            s.wait('31:1')
+            assert b'\x1b[19;40H\x1b[?25h' in s.screen
+            s.send('A#\x1b')
+            assert cell(13, change, '▌', cursor) in s.screen
+            s.send('\x13gg')
+            assert cell(13, change, '┃') in s.screen
+            s.send('ugg')
+            assert cell(13, track, '│') in s.screen
+            s.send('\x12gg')
+            assert cell(13, change, '┃') in s.screen
+            # A six-digit line number uses the next gutter cell.
+            (root/'large.txt').write_text('\n' * 99_999 + 'last')
+            s.send(' fflarge.txt\r')
+            s.wait('large.txt')
+            assert cell(3, cursor, '█', x=39) in s.screen
+            s.send(drag(39, 3, 39, 34))
+            s.wait('100000:1')
+            assert cell(34, cursor, '█', x=39) in s.screen
+            assert b'\x1b[19;41H\x1b[?25h' in s.screen
+            s.send(' q')
+            assert cell(13, change, '┃') in s.screen
+            config = json.loads(settings.read_text())
+            config['scrollbar'] = {'change_color': 205, 'cursor_color': 111}
+            config['git_colors'] = {'staged': 78, 'untracked': 9}
+            settings.write_text(json.dumps(config))
+            s.send(':reload\r')
+            assert cell(13, 205, '┃') in s.screen
+            s.send(':settings\r')
+            config = json.loads(settings.read_text())
+            assert config['scrollbar']['show_errors'] is True
+            assert config['scrollbar']['change_color'] == '#FF5FAF'
+            assert config['git_colors'] == {'staged': '#5FD787', 'unstaged': '#FF8700', 'untracked': 9}
+            s.send(':s/#87AFFF/#1a2B3c/f\r\x13')
+            s.wait('Сохранено')
+            s.send(' q')
+            assert cell(3, '#1a2B3c', '█') in s.screen
+            assert cell(13, '#FF5FAF', '┃') in s.screen
+            config['scrollbar'].update(cursor_color=123, show_changes=False)
+            settings.write_text(json.dumps(config))
+            s.send(':reload\r')
+            assert cell(3, 123, '█') in s.screen and cell(13, track, '│') in s.screen
+            s.send(' e eG')
+            assert cell(34, 123, '█', x=7) in s.screen
+            config['scrollbar']['enabled'] = False
+            settings.write_text(json.dumps(config))
+            s.send(':reload\r')
+            assert cell(34, 123, '█', x=7) not in s.screen and cell(3, track, '│', x=7) not in s.screen
+            assert file.read_text().splitlines()[30] == 'value_30 = 1#'
         elif what == 'ruler':
             file = root/'demo.py'
             original = '\t界abCD\n123456界9\n\t\tq\n' + 'v'*90 + '\n' + 'z'*110
@@ -1196,6 +1317,7 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
             s.wait('layout.diff_left_width')
             s.send('\x1b[F')
             s.wait('История коммитов')
+            s.wait('Space g r / R')
             s.send('\x1b[<0;4;5M')
             s.wait('Первые шаги')
             s.send('\x1b[<0;13;5M')
@@ -1524,29 +1646,77 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
             git('remote', 'remove', 'origin')
             s.send(' gp')
             s.wait('p  Pull · ошибка')
+        elif what == 'git-services':
+            s.send(' ffsame.txt\rA draft\x1b gr')
+            s.wait('Репозитории  3/3')
+            s.wait('project [проект] · main · +0 ~1 ?0')
+            s.wait('links/api ↗ · feature/api · +0 ~1 ?1')
+            s.wait('services/tasks · worker · +1 ~0 ?0')
+            s.send('feaTURE/')
+            s.wait('1/3')
+            s.send('\r')
+            s.wait('R ▾ links/api · feature/api')
+            s.wait('?? new.txt')
+            s.send('b')
+            s.wait('other-branch')
+            s.send('\x1b\r')
+            s.wait('Diff · same.txt')
+            s.wait('feature/api changed')
+            s.send('\x1ba')
+            s.wait('Добавлено в индекс')
+            assert repo(service, 'diff', '--cached', '--name-only') == 'same.txt'
+            assert not repo(root, 'diff', '--cached', '--name-only')
+            s.send('cservice draft\x1bR')
+            s.wait('links/api ↗ · feature/api · +1 ~0 ?1')
+            s.send('project\r')
+            s.wait('R ▾ project · main')
+            s.wait('c  Сообщение коммита')
+            s.wait('main changed draft')
+            assert 'Diff · same.txt' not in s.read(.02)
+            s.send('\x1b[<0;75;19M')
+            s.wait('Репозитории  3/3')
+            s.send('links/api\r')
+            s.wait('Черновик · service draft')
+            s.send('o')
+            s.wait('feature/api changed')
+            s.send('H')
+            s.wait('main changed draft')
+            s.send('\x13 gr')
+            assert (root/'same.txt').read_text() == 'main changed draft\n'
+            assert (service/'same.txt').read_text() == 'feature/api changed\n'
+            s.wait('services/tasks · worker')
+            s.send('worker\r')
+            s.wait('A  worker.txt')
+            s.send('h')
+            s.wait('feature/api baseline')
+            s.send(':restart\r', .5)
+            s.wait('feature/api baseline')
+            assert s.starts == 2
+            s.send('\x1b')
+            s.wait('R ▾ services/tasks · worker')
         elif what == 'git-explorer':
-            def wait_color(name, index):
-                pattern = rb'\x1b\[38;5;%d;48;5;\d+m[^\x1b]*' % index + re.escape(name.encode())
+            def wait_color(name, color):
+                pattern = rb'\x1b\[38;%s;48;5;\d+m[^\x1b]*' % sgr(color).encode() + re.escape(name.encode())
                 end = time.monotonic() + 5
                 while time.monotonic() < end:
                     s.read(.05)
                     if re.search(pattern, s.screen):
                         return
-                raise AssertionError((name, index, s.read(.02)))
+                raise AssertionError((name, color, s.read(.02)))
             s.wait('▸ [G] src')
-            wait_color('demo.py', 208)
+            wait_color('demo.py', '#FF8700')
             s.send('STljl')
             s.wait('[G] [S] [T] src')
             s.wait('[G] lib')
-            wait_color('main.rs', 78)
-            wait_color('new.txt', 203)
-            wait_color('item.txt', 208)
+            wait_color('main.rs', '#5FD787')
+            wait_color('new.txt', '#FF5F5F')
+            wait_color('item.txt', '#FF8700')
             config = json.loads(settings.read_text())
-            config['git_colors'] = {'untracked': 196, 'staged': 46, 'unstaged': 214}
+            config['git_colors'] = {'untracked': '#cb125a', 'staged': 46, 'unstaged': 214}
             settings.write_text(json.dumps(config))
             s.send(':reload\r')
             wait_color('main.rs', 46)
-            wait_color('new.txt', 196)
+            wait_color('new.txt', '#cb125a')
             wait_color('item.txt', 214)
             s.send(' gt')
             s.wait('Подсветка Git отключена')
@@ -1567,7 +1737,7 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
             s.wait('[G] [S] [T] src')
             wait_color('item.txt', 214)
             s.send('Eaadded.txt\r')
-            wait_color('added.txt', 196)
+            wait_color('added.txt', '#cb125a')
             s.send(' gt')
             s.wait('Подсветка Git отключена')
             s.close()
@@ -1853,7 +2023,7 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
 
 if __name__ == '__main__':
     fonts = ['fonts'] if sys.platform == 'darwin' and not {'TMUX', 'STY'}.intersection(os.environ) else []
-    for what in (sys.argv[1:] or ['memory','shell','projects','sessions','project-search','text-search','explorer-search','file-copy','settings','ruler','docker',*fonts,'resize','help','code-tools','yaml','database','words','external-edit','editor-copy','line-edit','auto-pairs','completion','edit','mouse','tabs','tab-search','no-git','git-init','git-preview','git-review','git-explorer','git-tree','git-commit','log-copy','python-project','python-dap','python-tty','python-steps','rust']):
+    for what in (sys.argv[1:] or ['memory','shell','projects','sessions','project-search','text-search','explorer-search','file-copy','settings','ruler','paging','scrollbar','docker',*fonts,'resize','help','code-tools','yaml','database','words','external-edit','editor-copy','line-edit','auto-pairs','completion','edit','mouse','tabs','tab-search','no-git','git-init','git-preview','git-review','git-services','git-explorer','git-tree','git-commit','log-copy','python-project','python-dap','python-tty','python-steps','rust']):
         with tempfile.TemporaryDirectory() as d:
             project = Path(d) / 'project'
             project.mkdir()

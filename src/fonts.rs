@@ -1,6 +1,6 @@
 //! Optional macOS text rendering for terminals supporting iTerm2 inline images.
 //! Keep ANSI as the source of truth for positions, styles, selection and hit-testing.
-use crate::{Panel, View, terminal::width};
+use crate::{Color, Panel, View, terminal::width};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use core_foundation::{
     attributed_string::CFMutableAttributedString,
@@ -72,8 +72,8 @@ pub struct Renderer {
 #[derive(Default, Clone, PartialEq)]
 struct Cell {
     text: String,
-    fg: u8,
-    bg: u8,
+    fg: Color,
+    bg: Color,
     width: u8,
     cursor: bool,
 }
@@ -88,7 +88,7 @@ struct Snapshot {
 pub struct Frame {
     cols: usize,
     cells: Vec<Cell>,
-    pending: Option<(usize, usize, usize, u8, u8)>,
+    pending: Option<(usize, usize, usize, Color, Color)>,
 }
 
 impl Frame {
@@ -131,7 +131,7 @@ impl Frame {
         }
     }
 
-    pub fn start(&mut self, offset: usize, x: usize, y: usize, fg: u8, bg: u8) {
+    pub fn start(&mut self, offset: usize, x: usize, y: usize, fg: Color, bg: Color) {
         self.pending = Some((offset, x, y, fg, bg));
     }
 }
@@ -169,7 +169,7 @@ impl Renderer {
             cols,
             cells: vec![
                 Cell {
-                    bg: 234,
+                    bg: 234.into(),
                     ..Cell::default()
                 };
                 cols * rows
@@ -295,7 +295,7 @@ fn redraw_row(data: &mut String, y: usize, row: &[Cell]) {
         }
         skip = x + usize::from(cell.width);
         if style != Some((cell.fg, cell.bg)) {
-            write!(data, "\x1b[38;5;{};48;5;{}m", cell.fg, cell.bg).unwrap();
+            write!(data, "\x1b[38;{};48;{}m", cell.fg, cell.bg).unwrap();
             style = Some((cell.fg, cell.bg));
         }
         if cell.text.is_empty() {
@@ -306,32 +306,8 @@ fn redraw_row(data: &mut String, y: usize, row: &[Cell]) {
     }
 }
 
-fn color(ctx: &CGContext, index: u8) {
-    let rgb = match index {
-        0..=15 => [
-            [0, 0, 0],
-            [205, 0, 0],
-            [0, 205, 0],
-            [205, 205, 0],
-            [0, 0, 238],
-            [205, 0, 205],
-            [0, 205, 205],
-            [229, 229, 229],
-            [127, 127, 127],
-            [255, 0, 0],
-            [0, 255, 0],
-            [255, 255, 0],
-            [92, 92, 255],
-            [255, 0, 255],
-            [0, 255, 255],
-            [255, 255, 255],
-        ][index as usize],
-        16..=231 => {
-            let c = index - 16;
-            [c / 36, c / 6 % 6, c % 6].map(|v| if v == 0 { 0 } else { 55 + 40 * v })
-        }
-        _ => [8 + 10 * (index - 232); 3],
-    };
+fn color(ctx: &CGContext, color: Color) {
+    let rgb = color.rgb();
     let [r, g, b] = rgb.map(|v| f64::from(v) / 255.0);
     ctx.set_rgb_fill_color(r, g, b, 1.0);
 }
@@ -399,7 +375,7 @@ fn raster(face: &CTFont, cells: &[&Cell], cols: usize) -> Option<String> {
             ctx.restore();
         }
         if c.cursor {
-            color(&ctx, 117);
+            color(&ctx, 117.into());
             ctx.fill_rect(CGRect::new(&CGPoint::new(x, y), &CGSize::new(3.0, h)));
         }
     }
@@ -420,14 +396,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn true_color_survives_partial_redraw_and_font_rendering() {
+        let cell = Cell {
+            text: "A".into(),
+            fg: Color::Rgb([17, 34, 51]),
+            bg: Color::Rgb([12, 123, 231]),
+            width: 1,
+            cursor: false,
+        };
+        let mut data = String::new();
+        redraw_row(&mut data, 0, std::slice::from_ref(&cell));
+        assert!(data.ends_with("\x1b[38;2;17;34;51;48;2;12;123;231mA"));
+        let face = load("Menlo", 24.0).unwrap();
+        let png = STANDARD
+            .decode(raster(&face, &[&cell], 1).unwrap())
+            .unwrap();
+        let mut reader = png::Decoder::new(png.as_slice()).read_info().unwrap();
+        let mut pixels = vec![0; reader.output_buffer_size()];
+        reader.next_frame(&mut pixels).unwrap();
+        assert_eq!(&pixels[..4], &[12, 123, 231, 255]);
+    }
+
+    #[test]
     fn raster_uses_requested_face_and_size() {
         let render = |name, size| {
             let face = load(name, size).unwrap();
             let cell = Cell {
                 text: "Я".into(),
                 width: 1,
-                fg: 189,
-                bg: 234,
+                fg: 189.into(),
+                bg: 234.into(),
                 cursor: false,
             };
             let image = STANDARD
@@ -468,9 +466,9 @@ mod tests {
             .insert("editor", load("Menlo", 32.0).unwrap());
         let mut paint = |cols: usize, x: usize| {
             let mut frame = renderer.frame(cols, 24).unwrap();
-            frame.start(0, 0, 2, 189, 234);
+            frame.start(0, 0, 2, 189.into(), 234.into());
             frame.finish("first");
-            frame.start(0, 0, 15, 189, 234);
+            frame.start(0, 0, 15, 189.into(), 234.into());
             frame.finish("last");
             let mut data = String::new();
             let mut cursor = Some((x, 2));
@@ -499,7 +497,7 @@ mod tests {
         let mut frame = renderer.frame(60, 20).unwrap();
         frame.cells[60].text.push('A');
         frame.cells[13 * 60].text.push('B');
-        frame.start(0, 20, 2, 189, 234);
+        frame.start(0, 20, 2, 189.into(), 234.into());
         let mut data = "中e\u{301}".to_owned();
         let mut cursor = Some((23, 2));
         renderer.draw(

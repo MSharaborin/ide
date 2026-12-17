@@ -20,6 +20,26 @@ static DEFAULTS: LazyLock<Value> = LazyLock::new(|| {
     serde_json::from_str(include_str!("../settings.json")).expect("settings.json")
 });
 
+const COLOR_FIELDS: &[(&str, &str)] = &[
+    ("git_colors", "staged"),
+    ("git_colors", "unstaged"),
+    ("git_colors", "untracked"),
+    ("scrollbar", "track_color"),
+    ("scrollbar", "cursor_color"),
+    ("scrollbar", "change_color"),
+    ("scrollbar", "error_color"),
+];
+
+fn migrate_colors(data: &mut Value) {
+    for &(section, key) in COLOR_FIELDS {
+        // The first 16 colors depend on the terminal theme. Keep them dynamic.
+        if let Some(color @ Color::Indexed(16..)) = Color::parse(&data[section][key]) {
+            let [r, g, b] = color.rgb();
+            data[section][key] = Value::String(format!("#{r:02X}{g:02X}{b:02X}"));
+        }
+    }
+}
+
 // Only the first field belongs to global settings.json.
 pub struct Settings(pub Value, pub(crate) Option<(PathBuf, Value)>);
 
@@ -94,6 +114,8 @@ impl Settings {
         }
         for key in [
             "docker",
+            "git_colors",
+            "scrollbar",
             "fonts/docker",
             "fonts",
             "fonts/editor",
@@ -121,6 +143,9 @@ impl Settings {
             }
         }
         for key in [
+            "scrollbar/enabled",
+            "scrollbar/show_changes",
+            "scrollbar/show_errors",
             "docker/enabled",
             "docker/auto_start",
             "docker/group_by_compose",
@@ -143,6 +168,15 @@ impl Settings {
             {
                 return Err(io::Error::other(format!(
                     "settings.json · {key} ожидает true или false"
+                )));
+            }
+        }
+        for &(section, key) in COLOR_FIELDS {
+            if let Some(value) = data[section].get(key)
+                && Color::parse(value).is_none()
+            {
+                return Err(io::Error::other(format!(
+                    "settings.json · {section}.{key} ожидает цвет в формате #RRGGBB"
                 )));
             }
         }
@@ -278,7 +312,7 @@ impl Settings {
                 )));
             }
         }
-        for group in ["layout", "tools", "git_colors"] {
+        for group in ["layout", "tools"] {
             let Some(values) = data.get(group) else {
                 continue;
             };
@@ -289,12 +323,11 @@ impl Settings {
             }
             for key in DEFAULTS[group].as_object().unwrap().keys() {
                 let v = &values[key];
-                if values.get(key).is_none() || (group != "git_colors" && v.is_null()) {
+                if v.is_null() {
                     continue;
                 }
                 let valid = match group {
                     "layout" => matches!(v.as_u64(), Some(1..=65535)),
-                    "git_colors" => matches!(v.as_u64(), Some(0..=255)),
                     _ => v.as_str().is_some_and(|s| !s.trim().is_empty()),
                 };
                 if !valid {
@@ -359,19 +392,37 @@ impl Settings {
         self.0["highlight_git"] != false
     }
 
+    fn color(&self, section: &str, key: &str) -> Color {
+        Color::parse(&self.0[section][key])
+            .or_else(|| Color::parse(&DEFAULTS[section][key]))
+            .expect("valid default color")
+    }
+
+    pub fn scrollbar(&self) -> Option<scrollbar::Style> {
+        let config = &self.0["scrollbar"];
+        if config["enabled"] == false {
+            return None;
+        }
+        let color = |key: &str| self.color("scrollbar", key);
+        Some(scrollbar::Style {
+            track: color("track_color"),
+            cursor: color("cursor_color"),
+            changes: (config["show_changes"] != false).then(|| color("change_color")),
+            errors: (config["show_errors"] != false).then(|| color("error_color")),
+        })
+    }
+
     pub fn docker_enabled(&self) -> bool {
         self.0["docker"]["enabled"] != false
     }
 
-    pub fn git_color(&self, group: git::Group) -> u8 {
+    pub fn git_color(&self, group: git::Group) -> Color {
         let key = match group {
             git::Group::Untracked => "untracked",
             git::Group::Staged => "staged",
             git::Group::Unstaged => "unstaged",
         };
-        self.0["git_colors"][key]
-            .as_u64()
-            .unwrap_or_else(|| DEFAULTS["git_colors"][key].as_u64().unwrap()) as u8
+        self.color("git_colors", key)
     }
 
     pub fn tool(&self, name: &str) -> Option<&str> {
@@ -428,12 +479,14 @@ impl App {
                 "ruff",
                 "tools",
                 "git_colors",
+                "scrollbar",
                 "terminal",
                 "fonts",
                 "docker",
             ] {
                 next[key] = latest.section(key);
             }
+            migrate_colors(&mut next);
             for key in [
                 "terminal_height",
                 "docker_height",
@@ -593,6 +646,98 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use Color::{Indexed, Rgb};
+
+    #[test]
+    fn scrollbar_defaults_overrides_and_disabled_state() {
+        let old = Settings::parse("{}").unwrap();
+        let style = old.scrollbar().unwrap();
+        assert_eq!(
+            (style.track, style.cursor, style.changes, style.errors),
+            (
+                Rgb([78; 3]),
+                Rgb([135, 175, 255]),
+                Some(Rgb([255, 175, 95])),
+                Some(Rgb([255, 135, 135]))
+            )
+        );
+        let custom = Settings::parse(
+            r#"{"scrollbar":{"cursor_color":0,"error_color":255,"show_changes":false}}"#,
+        )
+        .unwrap();
+        let style = custom.scrollbar().unwrap();
+        assert_eq!(
+            (style.track, style.cursor, style.changes, style.errors),
+            (Rgb([78; 3]), Indexed(0), None, Some(Indexed(255)))
+        );
+        assert!(
+            Settings::parse(r#"{"scrollbar":{"enabled":false}}"#)
+                .unwrap()
+                .scrollbar()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn colors_accept_mixed_case_and_preserve_full_rgb() {
+        let config = json!({
+            "scrollbar":{"track_color":"#0a1B2c","cursor_color":"#000000","change_color":"#FFFFFF"},
+            "git_colors":{"staged":"#F3b100","unstaged":208}
+        });
+        let settings = Settings::parse(&config.to_string()).unwrap();
+        let style = settings.scrollbar().unwrap();
+        assert_eq!(style.track, Rgb([10, 27, 44]));
+        assert_eq!(style.cursor, Rgb([0; 3]));
+        assert_eq!(style.changes, Some(Rgb([255; 3])));
+        assert_eq!(settings.git_color(git::Group::Staged), Rgb([243, 177, 0]));
+        assert_eq!(settings.git_color(git::Group::Unstaged), Indexed(208));
+
+        for &(group, key) in COLOR_FIELDS {
+            for value in [
+                "#fff",
+                "aabbcc",
+                "#+abcde",
+                "#д1234",
+                "#12345678",
+                "#123ggg",
+                "255",
+                "",
+            ] {
+                let mut invalid = config.clone();
+                invalid[group][key] = json!(value);
+                let error = Settings::parse(&invalid.to_string())
+                    .err()
+                    .unwrap()
+                    .to_string();
+                assert!(error.contains(&format!("{group}.{key}")) && error.contains("#RRGGBB"));
+            }
+        }
+    }
+
+    #[test]
+    fn opening_settings_migrates_palette_colors_without_changing_their_rgb() {
+        let mut data = json!({
+            "scrollbar":{"track_color":239, "cursor_color":111, "change_color":205, "error_color":210, "enabled":false},
+            "git_colors":{"untracked":203,"staged":78,"unstaged":208}
+        });
+        migrate_colors(&mut data);
+        assert_eq!(data["git_colors"], DEFAULTS["git_colors"]);
+        assert_eq!(data["scrollbar"]["change_color"], "#FF5FAF");
+        assert_eq!(data["scrollbar"]["enabled"], false);
+        for i in 0..=255u8 {
+            data["git_colors"]["staged"] = json!(i);
+            migrate_colors(&mut data);
+            let migrated = Color::parse(&data["git_colors"]["staged"]).unwrap();
+            if i < 16 {
+                assert_eq!(migrated, Indexed(i));
+            } else {
+                assert_eq!(migrated, Rgb(Indexed(i).rgb()));
+            }
+        }
+        let before = data.clone();
+        migrate_colors(&mut data);
+        assert_eq!(data, before);
+    }
 
     #[test]
     fn line_length_defaults_to_80_and_zero_hides_the_guide() {
@@ -617,10 +762,13 @@ mod tests {
     fn git_colors_accept_palette_indices_and_fill_missing_defaults() {
         use git::Group::*;
         let settings = Settings::parse(r#"{"git_colors":{"staged":0,"unstaged":255}}"#).unwrap();
-        assert_eq!(settings.git_color(Staged), 0);
-        assert_eq!(settings.git_color(Unstaged), 255);
-        assert_eq!(settings.git_color(Untracked), 203);
-        assert_eq!(Settings::parse("{}").unwrap().git_color(Unstaged), 208);
+        assert_eq!(settings.git_color(Staged), Indexed(0));
+        assert_eq!(settings.git_color(Unstaged), Indexed(255));
+        assert_eq!(settings.git_color(Untracked), Rgb([255, 95, 95]));
+        assert_eq!(
+            Settings::parse("{}").unwrap().git_color(Unstaged),
+            Rgb([255, 135, 0])
+        );
         assert!(settings.highlight_git());
         assert!(
             !Settings::parse(r#"{"highlight_git":false}"#)
@@ -634,6 +782,14 @@ mod tests {
         for input in [
             "[]",
             r#"{"layout": 1}"#,
+            r#"{"scrollbar":true}"#,
+            r#"{"scrollbar":{"enabled":1}}"#,
+            r#"{"scrollbar":{"show_errors":"true"}}"#,
+            r#"{"scrollbar":{"show_changes":null}}"#,
+            r#"{"scrollbar":{"cursor_color":256}}"#,
+            r#"{"scrollbar":{"track_color":-1}}"#,
+            r#"{"scrollbar":{"change_color":1.5}}"#,
+            r#"{"scrollbar":{"error_color":"red"}}"#,
             r#"{"docker":false}"#,
             r#"{"docker":{"enabled":1}}"#,
             r#"{"docker":{"follow_logs":"true"}}"#,

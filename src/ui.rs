@@ -6,12 +6,17 @@ use std::fmt::Write as _;
 use std::io::Write;
 use syntax::*;
 use terminal::{columns, width};
-const BG: u8 = 234;
+pub(crate) const BG: u8 = 234;
 const BAR: u8 = 235;
 const SELECT: u8 = 237;
 const RULER: u8 = 240;
 const RULER_BG: u8 = 238;
 const RED: u8 = 210;
+
+// Breakpoint, at least five digits, scrollbar, and a space before the code.
+pub(crate) fn gutter_width(lines: usize) -> usize {
+    3 + (lines.max(1).ilog10() as usize + 1).max(5)
+}
 
 fn file_search_button(side: usize) -> &'static str {
     if side >= 24 { " / Поиск " } else { " / " }
@@ -40,14 +45,15 @@ pub(crate) struct Screen {
     pub(crate) cursor: Option<(usize, usize)>,
 }
 impl Screen {
-    pub(crate) fn at(&mut self, x: usize, y: usize, fg: u8, bg: u8) {
+    pub(crate) fn at(&mut self, x: usize, y: usize, fg: impl Into<Color>, bg: impl Into<Color>) {
+        let (fg, bg) = (fg.into(), bg.into());
         #[cfg(target_os = "macos")]
         if let Some(frame) = &mut self.fonts {
             frame.finish(&self.data);
         }
         write!(
             self.data,
-            "\x1b[{};{}H\x1b[38;5;{};48;5;{}m",
+            "\x1b[{};{}H\x1b[38;{};48;{}m",
             y + 1,
             x + 1,
             fg,
@@ -59,7 +65,7 @@ impl Screen {
             frame.start(self.data.len(), x, y, fg, bg);
         }
     }
-    fn text(&mut self, x: usize, y: usize, n: usize, fg: u8, bg: u8, s: &str) {
+    fn text(&mut self, x: usize, y: usize, n: usize, fg: impl Into<Color>, bg: u8, s: &str) {
         if x >= self.w || y >= self.h || n == 0 {
             return;
         }
@@ -211,14 +217,12 @@ impl App {
             },
         );
         s.text(w - 30, 0, 10, GOLD, BAR, " ◆ Debug");
-        s.text(
-            w - 20,
-            0,
-            20,
-            PURPLE,
-            BAR,
-            &format!(" Git  {}", self.git.branch),
-        );
+        let git_button = if self.git.service.is_some() {
+            format!(" Git  {}", self.git.label())
+        } else {
+            format!(" Git  {}", self.git.branch)
+        };
+        s.text(w - 20, 0, 20, PURPLE, BAR, &git_button);
         let finding_file = self
             .prompt
             .as_ref()
@@ -278,13 +282,13 @@ impl App {
                         if let Some(group) = group {
                             self.settings.git_color(group)
                         } else if tests || marked {
-                            GREEN
+                            GREEN.into()
                         } else if source {
-                            CYAN
+                            CYAN.into()
                         } else if *d {
-                            BLUE
+                            BLUE.into()
                         } else {
-                            TEXT
+                            TEXT.into()
                         },
                         if selected && focused { SELECT } else { BAR },
                         &format!(
@@ -347,7 +351,8 @@ impl App {
             self.draw_review(&mut s, bottom);
         } else if let Some(b) = self.tabs.get_mut(self.tab) {
             let height = bottom - 2;
-            let code = side + 8;
+            let gutter = gutter_width(b.lines.len());
+            let code = side + gutter;
             if !reading_help {
                 b.follow(height, w - code);
             }
@@ -406,7 +411,7 @@ impl App {
                 s.text(
                     side,
                     y,
-                    8,
+                    gutter,
                     if bp || error {
                         RED
                     } else if stopped || !issues.is_empty() || warnings.is_some() {
@@ -418,7 +423,7 @@ impl App {
                     },
                     bg,
                     &format!(
-                        "{}{:>5}  ",
+                        "{}{:>digits$}  ",
                         if stopped && self.debug.in_history() {
                             "◀"
                         } else if stopped {
@@ -430,7 +435,8 @@ impl App {
                         } else {
                             " "
                         },
-                        row + 1
+                        row + 1,
+                        digits = gutter - 3
                     ),
                 );
                 if bg != BG {
@@ -506,6 +512,9 @@ impl App {
                 for y in 2 + b.lines.len().saturating_sub(b.top)..bottom {
                     s.text(code + n - b.left, y, 1, RULER, BG, "│");
                 }
+            }
+            if let Some(style) = self.settings.scrollbar() {
+                style.draw(&mut s, b, code - 2, height);
             }
             if self.focus == Focus::Editor {
                 let (x, y) = (code + b.col() - b.left, 2 + b.y - b.top);
@@ -767,7 +776,7 @@ impl App {
         } else if self.completion.is_some() && self.insert {
             " ↑ ↓ выбор   Enter принять   Ctrl+E скрыть   Esc NORMAL"
         } else if self.panel == Some(Panel::Git) && self.focus != Focus::Panel {
-            " Git · просмотр   Space g g управление   Esc закрыть"
+            " Git · просмотр   Space g r репозитории   Space g g управление   Esc закрыть"
         } else if self.insert {
             " Shift+Enter перенос   Ctrl+N / Ctrl+P подсказки   Ctrl+/ комментарий   Shift+Tab отступ   Esc NORMAL"
         } else if visual && self.settings.0["surround_selection"] != false {
@@ -783,7 +792,7 @@ impl App {
         } else if self.focus == Focus::Tree {
             " / поиск файла   S Source   T тесты   Space p v venv   v отметить   y копировать   p вставить   a файл   A папка   r имя   D удалить   Space h помощь"
         } else if self.panel == Some(Panel::Git) && self.focus == Focus::Panel {
-            " f fetch  p pull  P push  c коммит  o открыть  s переключить  a stage  u unstage  i init/origin  0 все  1 Staged  2 Unstaged  3 Untracked  h история"
+            " R репозитории  b ветки  f fetch  p pull  P push  c коммит  o открыть  s переключить  a stage  u unstage  i init/origin  0 все  1 Staged  2 Unstaged  3 Untracked  h история"
         } else if self.docker_focused() {
             if self.docker.logs_focused {
                 " Tab контейнеры   / поиск   n/N далее   v/V выделить   y копировать   G вниз   f поток   r обновить   Space D к коду"
@@ -840,7 +849,10 @@ impl App {
                 );
             }
         } else if let Some(p) = &self.prompt
-            && matches!(p.ask, Ask::Tabs { .. } | Ask::Explorer)
+            && matches!(
+                p.ask,
+                Ask::Tabs { .. } | Ask::Explorer | Ask::Repositories(_)
+            )
         {
             self.draw_picker(&mut s, p);
         } else if let Some(p) = &self.prompt {
@@ -909,7 +921,7 @@ impl App {
         } else if self.prefix == " r" {
             s.line(h - 1, BLUE, BG, " Space r   r запуск   s стоп   o OUTPUT   Тесты · a все   f файл   t под курсором   l повторить");
         } else if self.prefix == " g" {
-            s.line(h - 1, BLUE, BG, " Space g   g Git   t подсветка   h история   c коммит   f fetch   p pull   P push   i init/origin");
+            s.line(h - 1, BLUE, BG, " Space g   g Git   r репозитории   t подсветка   h история   c коммит   f fetch   p pull   P push   i init/origin");
         } else if !self.prefix.is_empty() {
             s.line(h - 1, BLUE, BG, &self.prefix.replace(' ', " Space "))
         } else if !self.message.is_empty() {
@@ -948,6 +960,7 @@ impl App {
     fn draw_picker(&self, s: &mut Screen, p: &Prompt) {
         let (x, width, first, rows) = p.picker_layout(self);
         let explorer = matches!(p.ask, Ask::Explorer);
+        let scanning = matches!(&p.ask, Ask::Repositories(picker) if picker.scanning);
         let count = p.matches().count();
         let prefix = if explorer {
             s.text(
@@ -960,7 +973,12 @@ impl App {
             );
             " / ".to_string()
         } else {
-            format!("  Вкладки  {count}/{}  │ Поиск  ", p.items.len())
+            let progress = if scanning { "…" } else { "" };
+            format!(
+                "  {}{progress}  {count}/{}  │ Поиск  ",
+                p.label,
+                p.items.len()
+            )
         };
         let query = path_tail(&p.text, width.saturating_sub(columns(&prefix) + 1));
         let label = format!("{prefix}{query}");
@@ -981,7 +999,9 @@ impl App {
                 width,
                 DIM,
                 SELECT,
-                if width < 20 {
+                if scanning {
+                    " Поиск репозиториев…"
+                } else if width < 20 {
                     " Нет файлов"
                 } else {
                     "  Ничего не найдено"
@@ -990,7 +1010,22 @@ impl App {
             bottom += 1;
         }
         for (i, (index, label)) in p.filtered().enumerate().skip(first).take(rows) {
-            let marker = if explorer && i == p.index {
+            let marker = if let Ask::Repositories(picker) = &p.ask {
+                let repo = &picker.repos[index];
+                if i == p.index {
+                    s.line(
+                        s.h - 2,
+                        TEXT,
+                        BAR,
+                        &path_tail(&repo.root.to_string_lossy(), s.w),
+                    );
+                }
+                if repo.root == self.git.root {
+                    "✓"
+                } else {
+                    " "
+                }
+            } else if explorer && i == p.index {
                 s.line(s.h - 2, TEXT, BAR, &path_tail(label, s.w));
                 "▸"
             } else if !explorer && index == self.view_index() {
@@ -1009,9 +1044,9 @@ impl App {
                     if i == p.index { SELECT } else { BAR },
                 )
             } else if i == p.index {
-                (BG, BLUE)
+                (BG.into(), BLUE)
             } else {
-                (TEXT, SELECT)
+                (TEXT.into(), SELECT)
             };
             s.text(
                 x,
@@ -1041,7 +1076,11 @@ impl App {
             width,
             DIM,
             BAR,
-            "  ↑ ↓ выбор   Enter открыть   Esc назад   Ctrl+U очистить   PgUp/Dn листать",
+            if matches!(p.ask, Ask::Repositories(_)) {
+                "  ↑ ↓  Enter выбрать  Esc назад   + Staged   ~ Unstaged   ? Untracked"
+            } else {
+                "  ↑ ↓ выбор   Enter открыть   Esc назад   Ctrl+U очистить   PgUp/Dn листать"
+            },
         );
     }
 
@@ -1241,6 +1280,15 @@ impl App {
         }
     }
 
+    fn repository_button_width(&self, start: usize) -> usize {
+        let available = self.grip_end().saturating_sub(start + 5);
+        if self.panel == Some(Panel::Git) && available >= 8 {
+            available.min(44)
+        } else {
+            0
+        }
+    }
+
     fn draw_panel(&mut self, s: &mut Screen, p: Panel, head: usize) {
         let n = s.h - 3 - head;
         let w = s.w;
@@ -1264,6 +1312,12 @@ impl App {
                 label,
             );
             start += width;
+        }
+        let repos = self.repository_button_width(start);
+        if repos > 0 {
+            let label = format!(" R ▾ {} ", self.git.label());
+            s.text(start, head, repos, CYAN, SELECT, &label);
+            start += repos;
         }
         let grip = self.grip_end() - start;
         if p == Panel::Terminal {
@@ -1494,6 +1548,12 @@ impl App {
             return Ok(());
         }
         let (side, bottom) = self.layout();
+        if button == 0 && y == bottom && self.panel == Some(Panel::Git) {
+            let start = self.grip_start();
+            if (start..start + self.repository_button_width(start)).contains(&x) {
+                return self.pick_repository();
+            }
+        }
         if button == 0
             && let Some(d) = self.divider_at(x, y)
         {
@@ -1534,8 +1594,9 @@ impl App {
             }
             return Ok(());
         }
+        let code = side + gutter_width(self.tabs.get(self.tab).map_or(0, |b| b.lines.len()));
         let definition =
-            button == 16 && self.view == View::File && (2..bottom).contains(&y) && x >= side + 8;
+            button == 16 && self.view == View::File && (2..bottom).contains(&y) && x >= code;
         if button != 0 && !definition {
             return Ok(());
         }
@@ -1641,14 +1702,21 @@ impl App {
                     self.close(false, false)
                 }
             }
+        } else if x == code - 2
+            && self.settings.scrollbar().is_some()
+            && self.view == View::File
+            && !self.tabs.is_empty()
+        {
+            self.scrollbar_drag = true;
+            self.seek_scrollbar(y);
         } else if let Some(b) = self.tabs.get_mut(self.tab) {
             self.focus = Focus::Editor;
             let row = b.top + y - 2;
             if row < b.lines.len() {
-                b.click(row, b.left + x.saturating_sub(side + 8));
+                b.click(row, b.left + x.saturating_sub(code));
                 if definition {
                     self.go_definition()?
-                } else if x < side + 8 {
+                } else if x < code {
                     self.breakpoint()?
                 } else {
                     self.editor_drag = Some((row, b.x))

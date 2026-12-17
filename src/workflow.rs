@@ -63,7 +63,8 @@ impl App {
         {
             if matches!(action, Action::Status) {
                 self.panel(Panel::Git, true);
-                self.message = "Нет репозитория Git · i создать и подключить origin".into();
+                self.message =
+                    "Нет репозитория Git · R выбрать сервис · i создать и подключить origin".into();
                 return Ok(());
             }
             return Err(e);
@@ -486,6 +487,7 @@ impl App {
         changed |= self.poll_docker();
         changed |= self.poll_open_files();
         changed |= self.poll_git()?;
+        changed |= self.poll_repositories();
         changed |= self.poll_search()?;
         changed |= self.poll_languages();
         changed |= self.poll_ruff()?;

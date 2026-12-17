@@ -1,3 +1,4 @@
+pub mod repositories;
 mod tree;
 use crate::runner::{Job, Kind, Log};
 use crate::{
@@ -12,6 +13,14 @@ use std::{
     process::Command,
 };
 pub use tree::{Entry, Group};
+
+const STATUS_ARGS: [&str; 5] = [
+    "--no-optional-locks",
+    "status",
+    "--porcelain=v1",
+    "-zb",
+    "-uall",
+];
 
 pub struct File {
     pub status: String,
@@ -56,6 +65,8 @@ pub struct Git {
     pub status_pending: bool,
     pub raw: Vec<u8>,
     pub root: PathBuf,
+    // Project-relative entry point. Git commands always use the physical root.
+    pub service: Option<PathBuf>,
     pub diff: Option<Diff>,
     pub history: Option<History>,
     pub pending: Option<Source>,
@@ -121,17 +132,18 @@ pub fn command() -> Command {
     cmd
 }
 impl Git {
+    fn enclosing(dir: &Path) -> Option<&Path> {
+        dir.ancestors().find(|p| p.join(".git").exists())
+    }
+
     pub fn new(dir: &Path) -> Self {
-        let root = dir
-            .ancestors()
-            .find(|p| p.join(".git").exists())
-            .unwrap_or(dir);
+        let root = Self::enclosing(dir).unwrap_or(dir);
         Self {
             root: root.into(),
             ..Self::default()
         }
     }
-    pub fn status(&mut self) {
+    fn read_status(&mut self) -> Vec<File> {
         let mut files = Vec::new();
         let mut fields = self.raw.split(|&b| b == 0);
         if let Some(head) = fields.next() {
@@ -161,6 +173,10 @@ impl Git {
                 old,
             })
         }
+        files
+    }
+    pub fn status(&mut self) {
+        let files = self.read_status();
         self.replace_files(files);
     }
     pub fn start(&mut self, a: Action) -> io::Result<()> {
@@ -177,6 +193,12 @@ impl Git {
         }
         if self.job.is_some() {
             return Err(io::Error::other("Git занят"));
+        }
+        // A removed submodule must never make Git fall back to its parent.
+        if self.service.is_some() && !self.root.join(".git").exists() {
+            return Err(io::Error::other(
+                "Репозиторий недоступен · Space g r выбрать другой",
+            ));
         }
         let mut cmd = command();
         let mut kind = Kind::Git;
@@ -200,13 +222,7 @@ impl Git {
             Status => {
                 self.status_pending = false;
                 kind = Kind::Status;
-                cmd.args([
-                    "--no-optional-locks",
-                    "status",
-                    "--porcelain=v1",
-                    "-zb",
-                    "-uall",
-                ]);
+                cmd.args(STATUS_ARGS);
             }
             Branches => {
                 kind = Kind::Branches;

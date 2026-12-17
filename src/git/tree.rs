@@ -20,7 +20,7 @@ impl Group {
         }
     }
 
-    fn includes(self, f: &File) -> bool {
+    pub(super) fn includes(self, f: &File) -> bool {
         match self {
             Self::Staged => f.staged(),
             Self::Unstaged => f.status != "??" && !f.status.ends_with(' '),

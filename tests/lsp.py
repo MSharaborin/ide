@@ -77,6 +77,8 @@ def simulated(root, settings):
         assert not (root/'events').exists()
         s.send(' ffdemo.py\r')
         s.wait('!    2')
+        s.wait('┃')
+        assert '\x1b[19;38H\x1b[38;2;255;135;135;48;5;234m┃'.encode() in s.screen
         first = pid(s, 'ty')
         s.send(']d')
         s.wait('ty · current')
