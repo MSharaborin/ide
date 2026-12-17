@@ -19,9 +19,9 @@
     "terminal": { "family": null, "size": null }
   },
   "git_colors": {
-    "staged": 78,
-    "unstaged": 208,
-    "untracked": 203
+    "staged": "#5FD787",
+    "unstaged": "#FF8700",
+    "untracked": "#FF5F5F"
   },
   "highlight_git": true,
   "highlight_unused": true,
@@ -85,6 +85,15 @@
       "F821",
       "F823"
     ]
+  },
+  "scrollbar": {
+    "enabled": true,
+    "show_changes": true,
+    "show_errors": true,
+    "track_color": "#4E4E4E",
+    "cursor_color": "#87AFFF",
+    "change_color": "#FFAF5F",
+    "error_color": "#FF8787"
   },
   "tab_size": 4,
   "terminal": {

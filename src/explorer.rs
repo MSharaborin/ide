@@ -13,16 +13,17 @@ pub struct Tree {
     pub index: usize,
     pub top: usize,
 }
+pub(crate) fn excluded(name: &std::ffi::OsStr) -> bool {
+    matches!(
+        name.to_str(),
+        Some(".git" | ".ide" | "target" | ".venv" | "node_modules" | "__pycache__" | ".DS_Store")
+    )
+}
 pub fn children(dir: &Path) -> io::Result<Vec<(PathBuf, bool)>> {
     let mut list = vec![];
     for ent in fs::read_dir(dir)? {
         let ent = ent?;
-        if matches!(
-            ent.file_name().to_str(),
-            Some(
-                ".git" | ".ide" | "target" | ".venv" | "node_modules" | "__pycache__" | ".DS_Store"
-            )
-        ) {
+        if excluded(&ent.file_name()) {
             continue;
         }
         let kind = ent.file_type()?;

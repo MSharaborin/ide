@@ -40,10 +40,17 @@ fn word_class(c: char) -> u8 {
 struct Change {
     start: usize,
     old: Vec<String>,
+    marks: Vec<usize>,
     count: usize,
     pos: Pos,
     rev: u64,
     points: BTreeSet<usize>,
+}
+
+impl Change {
+    fn bytes(&self) -> usize {
+        self.old.iter().map(String::len).sum::<usize>() + self.marks.len() * size_of::<usize>()
+    }
 }
 
 // Editors can write in place or atomically replace a file with another inode.
@@ -91,6 +98,8 @@ pub struct Buffer {
     pub left: usize,
     pub anchor: Option<Selection>,
     pub points: BTreeSet<usize>,
+    // Sorted edit locations for this open buffer. A deletion can sit at EOF.
+    pub changed_rows: Vec<usize>,
     pub query: Option<regex::Regex>,
     original: String,
     disk: DiskState,
@@ -175,6 +184,7 @@ impl Buffer {
             left: 0,
             anchor: None,
             points: BTreeSet::new(),
+            changed_rows: Vec::new(),
             query: None,
             rev: 0,
             saved: 0,
@@ -285,6 +295,17 @@ impl Buffer {
     pub fn shift(&mut self, delta: isize) {
         self.go(self.y.saturating_add_signed(delta), self.x)
     }
+    pub fn page(&mut self, height: usize, down: bool) {
+        if down {
+            // A centered jump near EOF can already put the last line above the bottom.
+            let last_top = self.lines.len().saturating_sub(height);
+            self.top = (self.top + height).min(last_top.max(self.top));
+            self.shift(height as isize);
+        } else {
+            self.top = self.top.saturating_sub(height);
+            self.shift(-(height as isize));
+        }
+    }
     pub fn word(&mut self, back: bool) {
         if back {
             loop {
@@ -387,11 +408,24 @@ impl Buffer {
         self.syntax.get_mut().invalidate(c.start);
         self.anchor = None;
         let count = c.old.len();
+        // Include the boundary just after the edit so a deletion can leave a
+        // mark even when the replacement has no lines. Undo restores that edge.
+        let first = self.changed_rows.partition_point(|&row| row < c.start);
+        let end = self
+            .changed_rows
+            .partition_point(|&row| row <= c.start + c.count);
+        if count != c.count {
+            for row in &mut self.changed_rows[end..] {
+                *row = *row - c.count + count;
+            }
+        }
+        let marks = self.changed_rows.splice(first..end, c.marks).collect();
         let old = self.lines.splice(c.start..c.start + c.count, c.old);
         let old = old.collect::<Vec<_>>();
 
         let inverse = Change {
             old,
+            marks,
             count,
             start: c.start,
             pos: (self.y, self.x),
@@ -405,22 +439,15 @@ impl Buffer {
         inverse
     }
     fn remember(&mut self, c: Change) {
-        self.bytes += c.old.iter().map(String::len).sum::<usize>();
+        self.bytes += c.bytes();
         self.undo.push_back(c);
         while self.undo.len() > 1 && (self.undo.len() > 2000 || self.bytes > 4 * 1024 * 1024) {
-            self.bytes -= self
-                .undo
-                .pop_front()
-                .unwrap()
-                .old
-                .iter()
-                .map(String::len)
-                .sum::<usize>();
+            self.bytes -= self.undo.pop_front().unwrap().bytes();
         }
     }
     pub fn undo(&mut self) {
         if let Some(c) = self.undo.pop_back() {
-            self.bytes -= c.old.iter().map(String::len).sum::<usize>();
+            self.bytes -= c.bytes();
             let inv = self.swap(c);
             self.redo.push(inv);
         }
@@ -432,6 +459,22 @@ impl Buffer {
         }
     }
     fn replace(&mut self, start: usize, count: usize, lines: Vec<String>, pos: Pos) {
+        let old = &self.lines[start..start + count];
+        let mut marks = Vec::new();
+        for (i, line) in lines.iter().enumerate() {
+            // A file-wide substitution can leave many intervening lines intact.
+            if old.get(i) != Some(line) || self.changed_rows.binary_search(&(start + i)).is_ok() {
+                marks.push(start + i);
+            }
+        }
+        if lines.len() < count && marks.is_empty() {
+            marks.push(start);
+        }
+        if self.changed_rows.binary_search(&(start + count)).is_ok()
+            && marks.last() != Some(&(start + lines.len()))
+        {
+            marks.push(start + lines.len());
+        }
         let diff = lines.len() as isize - count as isize;
         let points = self
             .points
@@ -451,6 +494,7 @@ impl Buffer {
             start,
             count,
             old: lines,
+            marks,
             pos,
             rev: self.next,
             points,

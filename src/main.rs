@@ -1,6 +1,7 @@
 mod actions;
 mod analysis;
 mod clipboard;
+mod color;
 mod completion;
 mod debug;
 mod definition;
@@ -21,6 +22,7 @@ mod resize;
 mod review;
 mod ruff;
 mod runner;
+mod scrollbar;
 mod search;
 mod session;
 mod settings;
@@ -32,6 +34,7 @@ mod test_run;
 mod ui;
 mod workflow;
 
+use color::Color;
 use debug::Debugger;
 use editor::{Buffer, Selection};
 use explorer::Tree;
@@ -70,6 +73,7 @@ enum Ask {
     Venv,
     Find,
     Explorer,
+    Repositories(git::repositories::Picker),
     Tabs { was_insert: bool },
     New(PathBuf, bool),
     Rename(PathBuf),
@@ -139,6 +143,7 @@ struct App {
     restart: Option<PathBuf>,
     restoring: session::Reviews,
     git: Git,
+    git_drafts: std::collections::HashMap<PathBuf, String>,
     docker: docker::Docker,
     log: Log,
     job: Option<Job>,
@@ -161,6 +166,7 @@ struct App {
     ruff: ruff::Checker,
     jumps: Vec<definition::Position>,
     editor_drag: Option<(usize, usize)>,
+    scrollbar_drag: bool,
     last_editor_click: Option<((usize, usize), std::time::Instant)>,
     completion: Option<completion::Completion>,
 }
@@ -191,6 +197,7 @@ impl App {
             restart: None,
             restoring: Default::default(),
             git,
+            git_drafts: Default::default(),
             docker: Default::default(),
             log: Log::default(),
             job: None,
@@ -213,6 +220,7 @@ impl App {
             ruff: Default::default(),
             jumps: vec![],
             editor_drag: None,
+            scrollbar_drag: false,
             last_editor_click: None,
             completion: None,
         })
@@ -220,6 +228,7 @@ impl App {
     fn open(&mut self, path: &Path) -> io::Result<()> {
         self.completion = None;
         self.editor_drag = None;
+        self.scrollbar_drag = false;
         self.last_editor_click = None;
         if let Some(b) = self.tabs.get_mut(self.tab) {
             b.anchor = None;
@@ -312,6 +321,7 @@ impl App {
                 && key != Key::Unknown
                 && (self.resize.is_some()
                     || self.editor_drag.is_some()
+                    || self.scrollbar_drag
                     || self.dragging_log()
                     || self.shell.as_ref().is_some_and(shell::Shell::dragging)
                     || !matches!(key, Key::Release(..) | Key::Mouse(_, _, 32..=63)))

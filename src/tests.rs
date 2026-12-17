@@ -315,6 +315,104 @@ fn git_init_prompts_for_origin_without_staging_or_publishing() {
 }
 
 #[test]
+fn git_service_picker_handles_an_unversioned_project_and_retargeted_links() {
+    use std::os::unix::fs::symlink;
+    let temp = tempdir().unwrap();
+    let parent = temp.path().canonicalize().unwrap();
+    let project = parent.join("workspace");
+    let link = project.join("api");
+    fs::create_dir(&project).unwrap();
+    for service in ["one", "two"] {
+        git(&parent, &["init", "-b", service, service]);
+        fs::create_dir(parent.join(service).join("src")).unwrap();
+    }
+    symlink("../one/src", &link).unwrap();
+    symlink("api", project.join("alias")).unwrap();
+    symlink("absent", project.join("broken")).unwrap();
+    symlink(".", project.join("loop")).unwrap();
+    let mut app = App::new(project.clone()).unwrap();
+    let list = |app: &mut App| {
+        app.pick_repository().unwrap();
+        let start = Instant::now();
+        loop {
+            app.poll_repositories();
+            let p = app.prompt.as_ref().unwrap();
+            if matches!(&p.ask, Ask::Repositories(r) if !r.scanning) {
+                assert_eq!(p.items.len(), 2);
+                assert!(p.items[0].contains("без Git"));
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(5));
+        }
+        press(app, Key::Down);
+    };
+    list(&mut app);
+    fs::remove_file(&link).unwrap();
+    symlink("../two/src", &link).unwrap();
+    assert!(app.handle(Key::Enter).is_err());
+    assert_eq!(app.git.root, project);
+    list(&mut app);
+    press(&mut app, Key::Enter);
+    assert_eq!(app.git.root, parent.join("two"));
+    assert_eq!(app.git.branch, "two");
+    assert_eq!(app.tree.root, project);
+    assert!(!project.join(".git").exists());
+    list(&mut app);
+    press(&mut app, Key::Home);
+    press(&mut app, Key::Enter);
+    assert_eq!(app.git.root, project);
+    assert!(app.git.branch.is_empty());
+}
+
+#[test]
+fn git_submodule_status_and_index_are_independent_from_parent() {
+    let temp = tempdir().unwrap();
+    let parent = temp.path().canonicalize().unwrap();
+    let project = parent.join("project");
+    let source = parent.join("source");
+    let service = project.join("nested");
+    for path in [&source, &project] {
+        fs::create_dir(path).unwrap();
+        git(path, &["init", "-b", "main"]);
+        configure(path);
+        fs::write(path.join("same.txt"), "base\n").unwrap();
+        git(path, &["add", "same.txt"]);
+        git(path, &["commit", "-m", "base"]);
+    }
+    git(
+        &project,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            source.to_str().unwrap(),
+            "nested",
+        ],
+    );
+    git(&project, &["commit", "-am", "add service"]);
+    git(&service, &["switch", "--detach"]);
+    fs::write(service.join("same.txt"), "child\n").unwrap();
+    fs::write(project.join("same.txt"), "parent\n").unwrap();
+    assert!(service.join(".git").is_file());
+    let mut app = App::new(project.clone()).unwrap();
+    drain(&mut app);
+    app.git = Git::for_repository(&project, Some(Path::new("nested")), &service).unwrap();
+    action(&mut app, Action::Status);
+    assert!(app.git.branch.contains("HEAD"));
+    assert_eq!(app.git.files.len(), 1);
+    action(&mut app, Action::Stage);
+    assert_eq!(
+        git(&service, &["diff", "--cached", "--name-only"]),
+        "same.txt"
+    );
+    assert!(git(&project, &["diff", "--cached", "--name-only"]).is_empty());
+    fs::rename(service.join(".git"), service.join("old-git")).unwrap();
+    assert!(app.git.start(Action::Unstage).is_err());
+}
+
+#[test]
 fn git_setup_keeps_existing_repo_and_remote() {
     let temp = tempdir().unwrap();
     let root = temp.path();
@@ -704,6 +802,59 @@ fn definition_centers_in_the_same_file_with_output_open() {
     app.handle(Key::Ctrl('o')).unwrap();
     let b = &app.tabs[0];
     assert_eq!((b.y, b.x, b.top), (60, 3, 47));
+}
+
+#[test]
+fn editor_pages_move_the_viewport_and_keep_the_cursor_column_and_selection() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("pages.txt");
+    fs::write(&path, "abcde\n".repeat(60) + "ab").unwrap();
+    let mut app = App::new(dir.path().into()).unwrap();
+    app.open(&path).unwrap();
+    app.size = (100, 30);
+    app.tabs[0].go(4, 3);
+    let pos = |app: &App| {
+        let b = &app.tabs[0];
+        (b.top, b.y, b.x)
+    };
+    app.handle(Key::PgDn).unwrap();
+    assert_eq!(pos(&app), (26, 30, 3));
+    app.handle(Key::PgUp).unwrap();
+    assert_eq!(pos(&app), (0, 4, 3));
+    app.handle(Key::Ch('v')).unwrap();
+    app.handle(Key::PgUp).unwrap();
+    assert_eq!(pos(&app), (0, 0, 3));
+    app.handle(Key::PgDn).unwrap();
+    assert!(matches!(app.tabs[0].anchor, Some(Selection::Text(4, 3))));
+    assert_eq!(pos(&app), (26, 26, 3));
+    app.handle(Key::Esc).unwrap();
+    app.handle(Key::Ch('i')).unwrap();
+    for _ in 0..3 {
+        app.handle(Key::PgDn).unwrap();
+    }
+    assert_eq!(pos(&app), (35, 60, 2));
+    assert!(app.insert && !app.tabs[0].dirty());
+}
+
+#[test]
+fn editor_paging_uses_remaining_height_only_when_editor_has_focus() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("pages.txt");
+    fs::write(&path, "line\n".repeat(120)).unwrap();
+    let mut app = App::new(dir.path().into()).unwrap();
+    app.open(&path).unwrap();
+    app.size = (100, 30);
+    app.panel(Panel::Output, false);
+    app.settings.0["layout"]["output_height"] = 10.into();
+    app.handle(Key::PgDn).unwrap();
+    assert_eq!((app.tabs[0].top, app.tabs[0].y), (16, 16));
+    app.settings.0["layout"]["output_height"] = 14.into();
+    app.handle(Key::PgUp).unwrap();
+    assert_eq!((app.tabs[0].top, app.tabs[0].y), (4, 4));
+    app.handle(Key::Ctrl('w')).unwrap();
+    assert!(app.output_focused());
+    app.handle(Key::PgDn).unwrap();
+    assert_eq!((app.tabs[0].top, app.tabs[0].y), (4, 4));
 }
 
 #[test]

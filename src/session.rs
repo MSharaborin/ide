@@ -170,6 +170,8 @@ impl App {
         };
         json!({
             "root": self.tree.root.to_str(), "tabs": tabs,
+            "git_service": self.git.service.as_deref().and_then(Path::to_str),
+            "git_root": self.git.root.to_str(),
             "active": self.tabs.get(self.tab).and_then(|b| b.path.to_str()),
             "view": view, "history": history, "diff": diff
         })
@@ -222,6 +224,23 @@ impl App {
             self.tab = active.unwrap_or(self.tabs.len() - 1);
             self.editor_focus();
             let _ = self.tree.reveal(&self.tabs[self.tab].path);
+        }
+        // Never replay a service's Diff or history against the parent project.
+        if let Some(root) = data["git_root"].as_str().map(Path::new) {
+            if let Some(service) = data["git_service"].as_str().map(Path::new) {
+                match Git::for_repository(&self.tree.root, Some(service), root) {
+                    Ok(mut git) => {
+                        git.status_pending = true;
+                        self.git = git;
+                    }
+                    Err(e) => {
+                        self.message = e.to_string();
+                        return;
+                    }
+                }
+            } else if root != self.git.root {
+                return;
+            }
         }
         if self.git.root.join(".git").exists() {
             self.restoring = Reviews::read(data);

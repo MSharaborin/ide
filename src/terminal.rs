@@ -317,8 +317,8 @@ impl Input {
                     "H" | "1H" | "1~" => Home,
                     "F" | "1F" | "4~" => End,
                     "3~" => Delete,
-                    "5~" => PgUp,
-                    "6~" => PgDn,
+                    "5~" | "5;1~" => PgUp,
+                    "6~" | "6;1~" => PgDn,
                     "200~" => {
                         let mut data = Vec::new();
                         while let Some(c) = byte(1000)? {

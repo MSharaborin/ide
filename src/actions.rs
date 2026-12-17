@@ -256,7 +256,10 @@ impl App {
         if matches!(p.ask, Ask::Commit) {
             return self.commit_key(p, key);
         }
-        if matches!(p.ask, Ask::Tabs { .. } | Ask::Explorer) {
+        if matches!(
+            p.ask,
+            Ask::Tabs { .. } | Ask::Explorer | Ask::Repositories(_)
+        ) {
             let (left, width, first, rows) = p.picker_layout(self);
             let explorer = matches!(p.ask, Ask::Explorer);
             let choice = match key {
@@ -280,7 +283,9 @@ impl App {
                     self.prompt = Some(p);
                     return Ok(());
                 };
-                if explorer {
+                if let Ask::Repositories(picker) = &p.ask {
+                    self.switch_repository(&picker.repos[index])?;
+                } else if explorer {
                     let path = self.tree.root.join(name);
                     self.tree.reveal(&path)?;
                     if key == Right {
@@ -636,6 +641,7 @@ impl App {
             " do" => self.debug_step("stepOut")?,
             " dl" => self.debug_step("live")?,
             " gg" => self.git_action(Action::Status)?,
+            " gr" => self.pick_repository()?,
             " gt" => self.toggle_git_highlight()?,
             " gi" => self.git_action(Action::Init)?,
             " gh" => self.git_action(Action::History(0))?,
@@ -704,6 +710,13 @@ impl App {
             self.before_mouse_copy = None;
         }
         let last_click = self.last_editor_click.take();
+        if std::mem::take(&mut self.scrollbar_drag)
+            && let Mouse(_, y, 32) | Release(_, y) = key
+        {
+            self.scrollbar_drag = matches!(key, Mouse(..));
+            self.seek_scrollbar(y);
+            return Ok(());
+        }
         if self.dragging_log() && self.log_mouse(&key)? {
             return Ok(());
         }
@@ -714,7 +727,8 @@ impl App {
             if let Some(b) = self.tabs.get_mut(self.tab) {
                 let row = (b.top + y.clamp(2, bottom.saturating_sub(1).max(2)) - 2)
                     .min(b.lines.len() - 1);
-                b.click(row, b.left + x.saturating_sub(side + 8));
+                let code = side + ui::gutter_width(b.lines.len());
+                b.click(row, b.left + x.saturating_sub(code));
                 b.anchor = ((b.y, b.x) != start).then_some(Selection::Text(start.0, start.1));
                 if matches!(key, Mouse(..)) {
                     self.editor_drag = Some(start);
@@ -883,14 +897,17 @@ impl App {
                     b.anchor = None;
                     return Ok(());
                 }
+                PgUp | PgDn => {
+                    let height = self.layout().1.saturating_sub(2).max(1);
+                    self.tabs[self.tab].page(height, key == PgDn);
+                    return Ok(());
+                }
                 Up
                 | Down
                 | Left
                 | Right
                 | Home
                 | End
-                | PgUp
-                | PgDn
                 | Ch('h' | 'j' | 'k' | 'l' | 'g' | 'G' | '0' | '$' | 'w' | 'e' | 'b' | '[' | ']')
                 | Ctrl('s') => (),
                 _ => b.anchor = None,
@@ -1136,8 +1153,6 @@ impl App {
             Right => b.x = (b.x + 1).min(b.len()),
             Up => b.shift(-1),
             Down => b.shift(1),
-            PgUp => b.shift(-12),
-            PgDn => b.shift(12),
             Home => b.x = 0,
             End => b.x = b.len(),
             _ if self.insert => match key {
@@ -1282,6 +1297,7 @@ impl App {
             Ch('P') => self.git_action(Action::Push)?,
             Ch('b') => self.git_action(Action::Branches)?,
             Ch('B') => self.ask(Ask::Branch, "Новая ветка", vec![]),
+            Ch('R') => self.pick_repository()?,
             Ch('r') => self.git_action(Action::Status)?,
             Ch('o') => {
                 if let Some((_, f)) = self.git.selected() {

@@ -192,6 +192,11 @@ impl App {
         }
     }
     pub fn apply_hunk(&mut self, discard: bool) -> io::Result<()> {
+        if !self.git.root.join(".git").exists() {
+            return Err(io::Error::other(
+                "Репозиторий недоступен · Space g r выбрать другой",
+            ));
+        }
         if self.git.job.is_some() {
             return Err(io::Error::other("Git занят"));
         }
