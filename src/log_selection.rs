@@ -1,7 +1,7 @@
 mod output;
 pub use output::{Output, character};
 
-use crate::{App, Key, Log, Panel, clipboard::copy, resize::Divider, terminal::width};
+use crate::{App, Key, Log, Panel, editor::Register, resize::Divider, terminal::width};
 use regex::Regex;
 use std::{borrow::Cow, io, ops::Range, sync::LazyLock};
 
@@ -170,9 +170,7 @@ impl App {
                 }
                 let text = selection.text(log);
                 if !text.is_empty() {
-                    copy(&text)
-                        .map_err(|e| io::Error::other(format!("Не удалось скопировать · {e}")))?;
-                    self.message = "Скопировано в буфер обмена".into();
+                    self.copy_register(Register::Text(text));
                 }
             } else {
                 log.drag = Some(selection);

@@ -4,16 +4,23 @@ use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Group {
+    Conflicts,
     Staged,
     Unstaged,
     Untracked,
 }
 
 impl Group {
-    const ALL: [Self; 3] = [Self::Staged, Self::Unstaged, Self::Untracked];
+    const ALL: [Self; 4] = [
+        Self::Conflicts,
+        Self::Staged,
+        Self::Unstaged,
+        Self::Untracked,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::Conflicts => "Conflicts",
             Self::Staged => "Staged",
             Self::Unstaged => "Unstaged",
             Self::Untracked => "Untracked",
@@ -22,8 +29,9 @@ impl Group {
 
     pub(super) fn includes(self, f: &File) -> bool {
         match self {
+            Self::Conflicts => f.conflicted(),
             Self::Staged => f.staged(),
-            Self::Unstaged => f.status != "??" && !f.status.ends_with(' '),
+            Self::Unstaged => !f.conflicted() && f.status != "??" && !f.status.ends_with(' '),
             Self::Untracked => f.status == "??",
         }
     }
@@ -58,7 +66,7 @@ pub struct Changes {
     pub top: usize,
     pub filter: Option<Group>,
     folded: BTreeSet<Group>,
-    expanded: [BTreeSet<PathBuf>; 3],
+    expanded: [BTreeSet<PathBuf>; 4],
 }
 
 impl Changes {
@@ -175,13 +183,18 @@ impl Git {
         let same = &self.files[at..];
         // MM/AM still need staging. A staged deletion may also have an
         // untracked replacement at exactly the same path.
-        [Group::Unstaged, Group::Untracked, Group::Staged]
-            .into_iter()
-            .find(|g| {
-                same.iter()
-                    .take_while(|f| f.path == path)
-                    .any(|f| g.includes(f))
-            })
+        [
+            Group::Conflicts,
+            Group::Unstaged,
+            Group::Untracked,
+            Group::Staged,
+        ]
+        .into_iter()
+        .find(|g| {
+            same.iter()
+                .take_while(|f| f.path == path)
+                .any(|f| g.includes(f))
+        })
     }
 
     // Collect from status, not from the visible (possibly folded) tree.
@@ -212,6 +225,15 @@ impl Git {
         Some((row.group, &self.files[i]))
     }
 
+    pub fn selected_conflict(&self, path: &Path) -> bool {
+        let Some(row) = self.changes.rows.get(self.changes.index) else {
+            return false;
+        };
+        row.group == Group::Conflicts
+            && self.conflicted(path)
+            && path.starts_with(self.root.join(row.path(&self.files)))
+    }
+
     pub(super) fn replace_files(&mut self, mut files: Vec<File>) {
         let tree = &mut self.changes;
         let old = tree.rows.get(tree.index).map(|row| {
@@ -223,13 +245,36 @@ impl Git {
         });
         files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
         self.unstaged.clear();
-        self.unstaged.extend(
-            files
-                .iter()
-                .enumerate()
-                .filter_map(|(i, file)| Group::Unstaged.includes(file).then_some(i)),
-        );
+        self.unstaged
+            .extend(files.iter().enumerate().filter_map(|(i, file)| {
+                (file.conflicted() || Group::Unstaged.includes(file)).then_some(i)
+            }));
+        let new_conflict = files.iter().any(File::conflicted)
+            && (!self.files.iter().any(File::conflicted)
+                || old.as_ref().is_some_and(|(group, path, file)| {
+                    *group == Group::Conflicts
+                        && *file
+                        && !files.iter().any(|f| f.conflicted() && f.path == *path)
+                }));
         self.files = files;
+        if new_conflict {
+            if tree.filter != Some(Group::Conflicts) {
+                tree.filter = None;
+            }
+            tree.folded.remove(&Group::Conflicts);
+            for f in self.files.iter().filter(|f| f.conflicted()) {
+                tree.expanded[Group::Conflicts as usize]
+                    .extend(f.path.ancestors().skip(1).map(Path::to_owned));
+            }
+            tree.build(&self.files);
+            tree.index = tree
+                .rows
+                .iter()
+                .position(|row| matches!(row.entry, Entry::File(_)))
+                .unwrap_or(0);
+            tree.top = 0;
+            return;
+        }
         let Some((mut group, path, file)) = old else {
             tree.build(&self.files);
             tree.first_item();
@@ -273,6 +318,28 @@ impl Git {
         }
         self.changes.build(&self.files);
         self.changes.first_item();
+    }
+
+    pub fn focus_conflict(&mut self, path: &Path) -> bool {
+        let Some(index) = self
+            .files
+            .iter()
+            .position(|f| f.conflicted() && f.path == path)
+        else {
+            return false;
+        };
+        let tree = &mut self.changes;
+        tree.filter = None;
+        tree.folded.remove(&Group::Conflicts);
+        tree.expanded[Group::Conflicts as usize]
+            .extend(path.ancestors().skip(1).map(Path::to_owned));
+        tree.build(&self.files);
+        tree.index = tree
+            .rows
+            .iter()
+            .position(|r| matches!(r.entry, Entry::File(i) if i == index))
+            .unwrap_or(0);
+        true
     }
 
     pub fn toggle_folder(&mut self) {

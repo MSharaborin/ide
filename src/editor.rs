@@ -458,7 +458,7 @@ impl Buffer {
             self.remember(inv)
         }
     }
-    fn replace(&mut self, start: usize, count: usize, lines: Vec<String>, pos: Pos) {
+    pub(crate) fn replace(&mut self, start: usize, count: usize, lines: Vec<String>, pos: Pos) {
         let old = &self.lines[start..start + count];
         let mut marks = Vec::new();
         for (i, line) in lines.iter().enumerate() {
@@ -600,7 +600,7 @@ impl Buffer {
         self.replace_at_cursor(c.encode_utf8(&mut [0; 4]));
     }
 
-    fn replace_at_cursor(&mut self, text: &str) {
+    pub(crate) fn replace_at_cursor(&mut self, text: &str) {
         let ((start, left), (end, right)) = self.edit_bounds();
         if start == end && left == right && !matches!(self.anchor, Some(Selection::Lines(_))) {
             return;
@@ -833,9 +833,29 @@ impl Buffer {
         self.replace(start, end - start + 1, lines, (self.y, self.x));
         count
     }
+
+    fn content_rows(&self) -> usize {
+        // A trailing newline creates an extra empty entry in the buffer.
+        self.lines.len() - usize::from(self.lines.last().is_some_and(String::is_empty))
+    }
+
+    pub fn cut_neighbor(&mut self, down: bool) -> Option<Register> {
+        let row = if down {
+            self.y + 1
+        } else {
+            self.y.checked_sub(1)?
+        };
+        if row >= self.content_rows() {
+            return None;
+        }
+        let cut = Register::Lines(self.lines[row].clone());
+        self.replace(row, 1, vec![], (self.y.min(row), self.x));
+        Some(cut)
+    }
+
     pub fn move_rows(&mut self, down: bool) {
         let (first, last) = self.selected_rows().into_inner();
-        let end = self.lines.len() - usize::from(self.lines.last().is_some_and(String::is_empty));
+        let end = self.content_rows();
         if last >= end || (down && last + 1 >= end) || (!down && first == 0) {
             return;
         }
@@ -921,27 +941,28 @@ impl Buffer {
         let lines = text.split('\n').map(String::from).collect();
         self.replace(row, usize::from(fill), lines, (row, 0));
     }
+    pub fn erase_char(&mut self, back: bool) -> Option<char> {
+        let x = self.x.checked_sub(usize::from(back))?;
+        let (offset, _) = self.line().char_indices().nth(x)?;
+        let mut line = self.line().to_owned();
+        let removed = line.remove(offset);
+        self.replace(self.y, 1, vec![line], (self.y, x));
+        Some(removed)
+    }
     pub fn erase(&mut self, back: bool) {
-        if (back && self.x == 0) || (!back && self.x == self.len()) {
-            if back && self.y == 0 {
-                return;
-            }
-            let i = self.y - usize::from(back);
-            if i + 1 >= self.lines.len() {
-                return;
-            }
-            self.replace(
-                i,
-                2,
-                vec![format!("{}{}", self.lines[i], self.lines[i + 1])],
-                (i, self.lines[i].chars().count()),
-            );
-        } else {
-            let x = self.x - usize::from(back);
-            let mut line = self.line().to_owned();
-            line.remove(byte(&line, x));
-            self.replace(self.y, 1, vec![line], (self.y, x));
+        if self.erase_char(back).is_some() || (back && self.y == 0) {
+            return;
         }
+        let i = self.y - usize::from(back);
+        if i + 1 >= self.lines.len() {
+            return;
+        }
+        self.replace(
+            i,
+            2,
+            vec![format!("{}{}", self.lines[i], self.lines[i + 1])],
+            (i, self.lines[i].chars().count()),
+        );
     }
     pub fn find(&mut self, reverse: bool) -> bool {
         let Some(query) = &self.query else {

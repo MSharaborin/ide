@@ -82,7 +82,7 @@ pub enum Kind {
     Dap,
     LanguageServer,
     Ruff,
-    Status,
+    Status(Option<crate::git::AfterStatus>),
     GitInit,
     Remotes,
     AddOrigin,
@@ -92,8 +92,13 @@ pub enum Kind {
     Index { stage: bool, count: usize },
     Diff,
     History(usize),
-    Files,
+    Files(bool),
+    Compare(crate::git::compare::Phase),
     Branches,
+    Targets(crate::git::operations::Target),
+    CheckGit,
+    SquashRange,
+    SquashObject,
 }
 pub enum Msg {
     Line(String),
@@ -152,13 +157,18 @@ impl Job {
                 Kind::Dap | Kind::LanguageServer => packets(out, &tx),
                 Kind::Run => stream(out, |text| tx.send(Msg::Stream(text)).is_ok()),
                 Kind::Ruff
-                | Kind::Status
+                | Kind::Status(_)
                 | Kind::Remotes
                 | Kind::Branches
+                | Kind::Targets(_)
+                | Kind::CheckGit
+                | Kind::SquashRange
+                | Kind::SquashObject
                 | Kind::Metadata(_)
                 | Kind::TestSelection
                 | Kind::History(_)
-                | Kind::Files
+                | Kind::Files(_)
+                | Kind::Compare(_)
                 | Kind::Diff => capture(out, &tx),
                 _ => {
                     lines(out, &tx);

@@ -53,7 +53,7 @@ impl Repository {
         }
         let mut cmd = command();
         cmd.args(["-c", "core.fsmonitor=false"]).args(STATUS_ARGS);
-        let mut job = Job::spawn(&mut cmd, Kind::Status, &self.root).ok()?;
+        let mut job = Job::spawn(&mut cmd, Kind::Status(None), &self.root).ok()?;
         let mut git = Git::default();
         while !cancelled.load(Ordering::Relaxed) {
             match job.rx.recv_timeout(Duration::from_millis(40)) {
@@ -65,8 +65,14 @@ impl Repository {
                         let files = git.read_status();
                         let count =
                             |group: Group| files.iter().filter(|f| group.includes(f)).count();
+                        let conflicts = count(Group::Conflicts);
+                        let warn = if conflicts == 0 {
+                            String::new()
+                        } else {
+                            format!(" !{conflicts}")
+                        };
                         return Some(format!(
-                            "{} · +{} ~{} ?{}",
+                            "{} · +{} ~{} ?{}{warn}",
                             git.branch,
                             count(Group::Staged),
                             count(Group::Unstaged),
@@ -193,7 +199,7 @@ impl App {
                 .git
                 .job
                 .as_ref()
-                .is_some_and(|j| !matches!(j.kind, Kind::Status))
+                .is_some_and(|j| !matches!(j.kind, Kind::Status(None)))
         {
             return Err(io::Error::other("Дождитесь завершения операции Git"));
         }

@@ -18,10 +18,25 @@ fn number(value: &Value) -> usize {
     value.as_u64().unwrap_or_default() as usize
 }
 
+fn branch_ref(value: &Value) -> Option<String> {
+    let s = value.as_str()?;
+    ((s.starts_with("refs/heads/") || s.starts_with("refs/remotes/"))
+        && !s.contains("..")
+        && !s.contains([':', '^', '~', '\0', ' ']))
+    .then(|| s.to_owned())
+}
+
+pub struct CompareLocation {
+    reference: Option<String>,
+    work: bool,
+    pub selected: Option<PathBuf>,
+}
+
 #[derive(Default)]
 pub struct Reviews {
     pub active: Option<View>,
     pub history: Option<(usize, usize)>,
+    pub compare: Option<CompareLocation>,
     pub diff: Option<(Source, usize)>,
 }
 
@@ -32,6 +47,14 @@ impl Reviews {
                 (page as usize).min(usize::MAX / 100),
                 number(&data["history"]["selected"]),
             )
+        });
+        let compare = data["compare"].as_object().map(|_| {
+            let c = &data["compare"];
+            CompareLocation {
+                reference: branch_ref(&c["branch"]),
+                work: c["work"] == true,
+                selected: c["path"].as_str().map(PathBuf::from),
+            }
         });
         let diff = &data["diff"];
         let diff = diff["path"].as_str().and_then(|path| {
@@ -46,6 +69,11 @@ impl Reviews {
             let version = match diff["version"].as_str()? {
                 "work" => Version::Work,
                 "index" => Version::Index,
+                "conflict" => Version::Conflict,
+                "branch" => Version::Branch {
+                    reference: branch_ref(&diff["branch"])?,
+                    work: diff["work"] == true,
+                },
                 id if matches!(id.len(), 40 | 64) && id.bytes().all(|b| b.is_ascii_hexdigit()) => {
                     Version::Commit(id.into())
                 }
@@ -62,12 +90,14 @@ impl Reviews {
         });
         let active = match data["view"].as_str() {
             Some("history") if history.is_some() => Some(View::History),
+            Some("compare") if compare.is_some() => Some(View::Compare),
             Some("diff") if diff.is_some() => Some(View::Diff),
             _ => None,
         };
         Self {
             active,
             history,
+            compare,
             diff,
         }
     }
@@ -78,6 +108,10 @@ impl App {
         if self.job.is_some() {
             return Err(io::Error::other("Сначала остановите запуск · Space r s"));
         }
+        self.check_git_idle()
+    }
+
+    pub fn check_git_idle(&self) -> io::Result<()> {
         if self.git.job.as_ref().is_some_and(|job| {
             matches!(
                 job.kind,
@@ -88,6 +122,9 @@ impl App {
                     | Kind::Commit
                     | Kind::Index { .. }
                     | Kind::Branches
+                    | Kind::CheckGit
+                    | Kind::SquashRange
+                    | Kind::SquashObject
             )
         }) {
             return Err(io::Error::other("Дождитесь завершения операции Git"));
@@ -149,6 +186,10 @@ impl App {
             .map(|h| (h.page, h.selected))
             .or(self.restoring.history)
             .map(|(page, selected)| json!({"page": page, "selected": selected}));
+        let compare = self.git.compare.as_ref().map(|c| {
+            json!({"branch": c.reference, "work": c.work,
+                "path": c.files.get(c.selected).and_then(|f| f.path.to_str())})
+        });
         let diff = self
             .git
             .diff
@@ -160,20 +201,28 @@ impl App {
                     Version::Work => "work",
                     Version::Index => "index",
                     Version::Commit(id) => id.as_str(),
+                    Version::Conflict => "conflict",
+                    Version::Branch { reference, work } => {
+                        return json!({"path": source.path.to_str(),
+                        "version": "branch", "branch": reference, "work": work, "hunk": hunk});
+                    }
                 };
                 json!({"path": source.path.to_str(), "version": version, "hunk": hunk})
             });
         let view = match self.restoring.active.unwrap_or(self.view) {
             View::File => "file",
             View::History => "history",
+            View::Compare => "compare",
             View::Diff => "diff",
         };
         json!({
             "root": self.tree.root.to_str(), "tabs": tabs,
             "git_service": self.git.service.as_deref().and_then(Path::to_str),
             "git_root": self.git.root.to_str(),
+            "history_ref": self.git.history_ref,
             "active": self.tabs.get(self.tab).and_then(|b| b.path.to_str()),
-            "view": view, "history": history, "diff": diff
+            "view": view, "history": history, "compare": compare, "diff": diff,
+            "diff_from_compare": self.git.diff_from_compare
         })
     }
 
@@ -243,6 +292,8 @@ impl App {
             }
         }
         if self.git.root.join(".git").exists() {
+            self.git.history_ref = branch_ref(&data["history_ref"]);
+            self.git.diff_from_compare = data["diff_from_compare"] == true;
             self.restoring = Reviews::read(data);
         }
     }
@@ -254,13 +305,23 @@ impl App {
         }
         if let Some((page, _)) = self.restoring.history {
             self.git.start(git::Action::History(page))?;
+        } else if let Some(c) = &self.restoring.compare {
+            self.compare(c.reference.clone(), c.work)?;
         } else if let Some((source, _)) = &mut self.restoring.diff {
-            source.untracked = source.version == Version::Work
-                && self
+            if source.version == Version::Conflict
+                && !self
                     .git
                     .files
                     .iter()
-                    .any(|f| f.path == source.path && f.status == "??");
+                    .any(|f| f.conflicted() && f.path == source.path)
+            {
+                self.restoring.diff = None;
+                if self.git.compare.is_some() && self.restoring.active.take() == Some(View::Diff) {
+                    self.show_review(View::Compare);
+                }
+                return Ok(());
+            }
+            source.update_untracked(&self.git.files);
             self.git.start(git::Action::Inspect(source.clone()))?;
         }
         Ok(())
