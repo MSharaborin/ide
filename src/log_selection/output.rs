@@ -120,18 +120,17 @@ impl Log {
             .max((col + size).saturating_sub(width));
     }
 
-    fn copy_output(&self) -> io::Result<Register> {
+    fn output_register(&self) -> Register {
         let text = if let Some(selection) = self.output.selection() {
             selection.selected_text(self)
         } else {
             plain(&self.lines[self.output_point().0]).into_owned()
         };
-        copy(&text).map_err(|e| io::Error::other(format!("Не удалось скопировать · {e}")))?;
-        Ok(if self.output.selecting() && !self.output.whole_lines {
+        if self.output.selecting() && !self.output.whole_lines {
             Register::Text(text)
         } else {
             Register::Lines(text)
-        })
+        }
     }
 
     pub fn search_output(&mut self, text: &str) -> io::Result<()> {
@@ -278,9 +277,9 @@ impl App {
             }
             Esc if nav.selecting() => nav.anchor = None,
             Ch('y') | Ctrl('c') => {
-                self.register = Some(log.copy_output()?);
+                let register = log.output_register();
                 log.output.anchor = None;
-                self.message = "Скопировано в буфер обмена".into();
+                self.copy_register(register);
             }
             Ch('n' | 'N') => log.find_output(*key == Ch('N'), false)?,
             _ => return Ok(false),

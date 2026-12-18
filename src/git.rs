@@ -1,3 +1,6 @@
+pub mod compare;
+pub mod conflicts;
+pub mod operations;
 pub mod repositories;
 mod tree;
 use crate::runner::{Job, Kind, Log};
@@ -28,10 +31,11 @@ pub struct File {
     pub old: Option<PathBuf>,
 }
 impl File {
+    pub fn conflicted(&self) -> bool {
+        self.status.contains('U') || matches!(self.status.as_str(), "AA" | "DD")
+    }
     pub fn staged(&self) -> bool {
-        !self.status.starts_with([' ', '?'])
-            && !self.status.contains('U')
-            && !matches!(self.status.as_str(), "AA" | "DD")
+        !self.status.starts_with([' ', '?']) && !self.conflicted()
     }
     pub fn name(&self) -> String {
         if let Some(old) = &self.old {
@@ -68,7 +72,13 @@ pub struct Git {
     // Project-relative entry point. Git commands always use the physical root.
     pub service: Option<PathBuf>,
     pub diff: Option<Diff>,
+    pub compare: Option<Box<compare::Comparison>>,
+    pub comparing: Option<Box<compare::Comparison>>,
+    pub diff_from_compare: bool,
     pub history: Option<History>,
+    pub history_ref: Option<String>,
+    pub progress: Option<operations::Operation>,
+    pub plan: Option<operations::Request>,
     pub pending: Option<Source>,
     pub refresh_diff: bool,
 }
@@ -82,15 +92,26 @@ pub enum Action {
     Diff(bool),
     Inspect(Source),
     History(usize),
-    Files(String),
+    Files(String, bool),
+    Compare(Option<String>, bool),
+    CompareLog(usize),
     Commit(String),
     Fetch,
     Push,
     Pull,
     Branches,
+    Targets(operations::Target),
+    Check(operations::Request),
     Switch(String),
     Create(String),
 }
+
+#[derive(Clone, Copy, Debug)]
+pub enum AfterStatus {
+    Targets(operations::Target),
+    History,
+}
+
 // Accept clone URLs and SSH's user@host:path syntax, not shell commands or
 // external remote helpers. Avoid saving embedded HTTPS credentials in .git/config.
 pub fn valid_origin(url: &str) -> bool {
@@ -176,18 +197,39 @@ impl Git {
         files
     }
     pub fn status(&mut self) {
+        self.progress = operations::Operation::detect(&self.root);
         let files = self.read_status();
         self.replace_files(files);
+        if let Some(review) = &mut self.compare {
+            review.sync_conflicts(&self.files);
+        }
     }
     pub fn start(&mut self, a: Action) -> io::Result<()> {
         use Action::*;
+        // Opening a picker or history at startup needs the current branch first.
+        if !self.refresh_diff
+            && let Some(job) = &mut self.job
+            && let Kind::Status(after) = &mut job.kind
+        {
+            match a {
+                Targets(target) => {
+                    *after = Some(AfterStatus::Targets(target));
+                    return Ok(());
+                }
+                History(0) => {
+                    *after = Some(AfterStatus::History);
+                    return Ok(());
+                }
+                _ => (),
+            }
+        }
         // These operations refresh status themselves when done.
-        if matches!(a, Init | AddOrigin(_) | Commit(_))
+        if matches!(a, Init | AddOrigin(_) | Commit(_) | Check(_) | Compare(..))
             && !self.refresh_diff
             && self
                 .job
                 .as_ref()
-                .is_some_and(|job| matches!(job.kind, Kind::Status))
+                .is_some_and(|job| matches!(job.kind, Kind::Status(None)))
         {
             self.job = None;
         }
@@ -221,26 +263,66 @@ impl Git {
             }
             Status => {
                 self.status_pending = false;
-                kind = Kind::Status;
+                kind = Kind::Status(None);
                 cmd.args(STATUS_ARGS);
+            }
+            Targets(target) => {
+                kind = Kind::Targets(target);
+                cmd.args([
+                    "for-each-ref",
+                    "--format=%(refname)",
+                    "refs/heads",
+                    "refs/remotes",
+                ]);
+            }
+            Check(request) => {
+                kind = Kind::CheckGit;
+                cmd.args(STATUS_ARGS);
+                self.plan = Some(request);
             }
             Branches => {
                 kind = Kind::Branches;
                 cmd.args(["branch", "--format=%(refname:short)"]);
             }
-            History(page) => {
-                kind = Kind::History(page);
+            Compare(reference, work) => {
+                kind = Kind::Compare(compare::Phase::Status);
+                self.status_pending = false;
+                self.comparing = Some(Box::new(compare::Comparison::new(reference, work)));
+                cmd.args(STATUS_ARGS);
+            }
+            History(page) | CompareLog(page) => {
+                let comparing = matches!(a, CompareLog(_));
+                kind = if comparing {
+                    Kind::Compare(compare::Phase::Log(page))
+                } else {
+                    Kind::History(page)
+                };
                 cmd.args([
                     "log",
                     "-z",
-                    "--format=%H%x00%as%x00%an%x00%s",
+                    if comparing {
+                        "--format=%H%x00%P%x00%as%x00%an%x00%m %s"
+                    } else {
+                        "--format=%H%x00%P%x00%as%x00%an%x00%s"
+                    },
                     "--no-show-signature",
                     "-n101",
                     &format!("--skip={}", page * 100),
                 ]);
+                if comparing {
+                    let name = self
+                        .compare
+                        .as_ref()
+                        .and_then(|c| c.reference.as_ref())
+                        .ok_or_else(|| io::Error::other("Выберите ветку для сравнения"))?;
+                    cmd.arg("--left-right").arg(format!("{name}...HEAD"));
+                } else if let Some(name) = &self.history_ref {
+                    cmd.arg(name);
+                }
+                cmd.arg("--");
             }
-            Files(id) => {
-                kind = Kind::Files;
+            Files(id, comparing) => {
+                kind = Kind::Files(comparing);
                 cmd.args([
                     "show",
                     "--no-show-signature",
@@ -278,6 +360,11 @@ impl Git {
                     .filter(|(_, files)| !files.is_empty())
                     .ok_or_else(|| io::Error::other("Нет файлов для обработки"))?;
                 let stage = group != Group::Staged;
+                if group == Group::Conflicts {
+                    for file in &files {
+                        conflicts::check_resolved(&self.root.join(&file.path))?;
+                    }
+                }
                 if matches!(a, Stage) && !stage {
                     return Err(io::Error::other("Уже в Staged · u снять с подготовки"));
                 }
@@ -347,7 +434,7 @@ impl Git {
         let job = Job::spawn(&mut cmd, kind, &self.root)?;
         self.raw.clear();
         // A background status refresh preserves both the log and its heading.
-        if !matches!(kind, Kind::Status) {
+        if !matches!(kind, Kind::Status(_)) {
             self.log = Log::default();
             self.sync = sync_label.map(|label| SyncStatus { label, exit: None });
         }

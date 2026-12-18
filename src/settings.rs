@@ -418,7 +418,7 @@ impl Settings {
 
     pub fn git_color(&self, group: git::Group) -> Color {
         let key = match group {
-            git::Group::Untracked => "untracked",
+            git::Group::Untracked | git::Group::Conflicts => "untracked",
             git::Group::Staged => "staged",
             git::Group::Unstaged => "unstaged",
         };

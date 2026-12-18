@@ -99,7 +99,7 @@ class Session:
 def test(root, what):
     settings = root.parent / '.config/ide/settings.json'
     # Measure the standalone editor and exercise the built-in analysis in isolation.
-    if what in ('memory', 'shell', 'ruler', 'scrollbar', 'code-tools', 'external-edit', 'test-python', 'test-rust'):
+    if what in ('memory', 'shell', 'ruler', 'scrollbar', 'code-tools', 'shared-copy', 'external-edit', 'test-python', 'test-rust'):
         settings.parent.mkdir(parents=True)
         settings.write_text(json.dumps({'lsp': {'enabled': False}, 'ruff': {'on_save': False}}))
     if what == 'settings':
@@ -131,6 +131,24 @@ def test(root, what):
         (root/'src/actions.rs').write_text('pub fn hello() {}\n')
     if what == 'git-preview':
         subprocess.run(['git', 'init', '-q', root], check=True)
+    if what in ('git-operations', 'git-compare'):
+        def history_git(*args):
+            return subprocess.check_output(['git', *args], cwd=root, text=True).strip()
+        history_git('init', '-q', '-b', 'main')
+        for key, value in [('user.name', 'Test'), ('user.email', 'test@example.com'),
+                           ('commit.gpgSign', 'false'), ('core.hooksPath', '/dev/null'),
+                           ('rerere.enabled', 'false')]:
+            history_git('config', key, value)
+        conflict = root/'src/message.txt'
+        conflict.write_text('base\n')
+        history_git('add', '.')
+        history_git('commit', '-qm', 'base')
+        history_git('switch', '-qc', 'feature/test')
+        conflict.write_text('incoming text\n')
+        history_git('commit', '-qam', 'incoming change')
+        history_git('switch', '-q', 'main')
+        conflict.write_text('local text\n')
+        history_git('commit', '-qam', 'local change')
     if what == 'git-services':
         def repo(where, *args):
             return subprocess.check_output(
@@ -267,6 +285,9 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
     pbcopy = root.parent / 'pbcopy'
     pbcopy.write_text('#!/bin/sh\ncat > "$TEST_CLIPBOARD"\n')
     pbcopy.chmod(0o755)
+    pbpaste = root.parent / 'pbpaste'
+    pbpaste.write_text('#!/bin/sh\ncat "$TEST_CLIPBOARD"\n')
+    pbpaste.chmod(0o755)
     extra_env.update(PATH=f'{root.parent}:{os.environ["PATH"]}', TEST_CLIPBOARD=str(clipboard))
     if what == 'log-copy':
         subprocess.run(['git', 'init', '-q', root], check=True)
@@ -514,6 +535,56 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
             s.wait('fn updated()')
             s.send('L')
             s.wait('updated_in_background = True')
+        elif what == 'shared-copy':
+            other = root.parent/'second'
+            other.mkdir()
+            source, target = root/'demo.py', other/'target.txt'
+            source.write_text('привет мир\nsecond\n')
+            target.write_text('A!\nold\n')
+            t = Session(other, extra_env=extra_env)
+            def copy_from(session, keys):
+                session.screen = b''
+                session.send(keys)
+                session.wait('Скопировано в буфер обмена')
+
+            def paste_into(keys, expected):
+                t.screen = b''
+                t.send(keys+'\x13')
+                t.wait('Сохранено')
+                assert target.read_text() == expected, target.read_text()
+
+            try:
+                t.send(' fftarget.txt\r')
+                t.wait('NORMAL target.txt')
+                copy_from(s, ' ffdemo.py\rvey')
+                paste_into('p', 'Aпривет!\nold\n')
+                copy_from(t, 'u0yy')
+                copy_from(s, 'yy')
+                paste_into('p', 'A!\nпривет мир\nold\n')
+                t.send('ugg0')
+                copy_from(s, 'j0vey')
+                paste_into('P', 'A!\nsecond\nold\n')
+                t.send('ugg0')
+                copy_from(s, 'gg0vey')
+                paste_into('j0viwP', 'A!\nпривет\n')
+                t.send('ugg0')
+                copy_from(s, 'j0vey')
+                copy_from(t, drag(40, 4, 42, 4))
+                paste_into('P', 'A!\nsecond\n')
+                paste_into('ugg0ddp', 'old\nA!\n')
+                # An external copy should not supersede the private cut for p.
+                t.send('u')
+                copy_from(s, 'ggVjy')
+                assert 'привет' not in (settings.parent/'clipboard.meta').read_text()
+                clipboard.write_text('external')
+                paste_into('p', 'old\nA!\n')
+                paste_into('gg0\x1b[200~:qa!\r\n界\x1b[201~', ':qa!\n界old\nA!\n')
+                paste_into('ugg0viw\x1b[200~новый\x1b[201~', 'новый\nA!\n')
+                t.send('ugg0')
+                copy_from(s, 'ggVjy')
+                paste_into('p', 'old\nпривет мир\nsecond\nA!\n')
+            finally:
+                t.close()
         elif what == 'editor-copy':
             file = root/'demo.py'
             file.write_text('life()\nпривет мир\n界abc\n')
@@ -1144,6 +1215,26 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
             assert cell(13, track, '│') in s.screen
             s.send('\x12gg')
             assert cell(13, change, '┃') in s.screen
+            # Nine consecutive edits must stay beside the code in a 32-row editor.
+            (root/'short.txt').write_text('\n'.join(['old'] * 9))
+            s.send(' ffshort.txt\r')
+            s.wait('short.txt')
+            s.send(':s/old/new/f\rgg')
+            assert cell(3, change, '▌', cursor) in s.screen
+            assert all(cell(row, change, '┃') in s.screen for row in range(4, 12))
+            assert all(cell(row, track, '│') in s.screen for row in range(12, 35))
+            s.send(drag(38, 3, 38, 8))
+            s.wait('6:1')
+            assert cell(8, change, '▌', cursor) in s.screen
+            termios.tcsetwinsize(s.slave, (12, 124))
+            s.send('G')
+            assert cell(10, change, '▌', cursor) in s.screen
+            termios.tcsetwinsize(s.slave, (36, 124))
+            s.send('G')
+            assert cell(11, change, '▌', cursor) in s.screen
+            assert b'\x1b[11;40H\x1b[?25h' in s.screen
+            s.send('u q')
+            assert cell(13, change, '┃') in s.screen
             # A six-digit line number uses the next gutter cell.
             (root/'large.txt').write_text('\n' * 99_999 + 'last')
             s.send(' fflarge.txt\r')
@@ -1289,6 +1380,39 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
             s.send('\x1b:layout-reset\r')
             s.wait('Автоматические размеры восстановлены')
             assert all(v is None for v in json.loads(settings.read_text())['layout'].values())
+        elif what == 'help-search':
+            s.send(' h/MeRgE')
+            s.wait('Поиск HELP')
+            s.wait('Merge · как объединить ветки')
+            s.wait('merge origin/master → feature/login')
+            s.send('\x1b[B')
+            s.wait('  2/')
+            s.send('\x1b[A\r')
+            s.wait('n/N далее/назад')
+            s.send('n')
+            s.wait('2/')
+            s.send('N')
+            s.wait('Merge · как объединить ветки')
+            s.send('\x06РЕБЕЙЗ')
+            s.wait('Rebase · перенос коммитов')
+            s.send('\x15чери пик')
+            s.wait('Cherry-pick · перенести один коммит')
+            s.send('\x15конфликты')
+            s.wait('Конфликты · как разрешить конфликт')
+            s.send('\x15неттакогораздела')
+            s.wait('Нет совпадений')
+            s.send('\x1b')
+            s.wait('Merge · как объединить ветки')
+            s.send('\x1b[<0;119;5M')
+            s.wait('Поиск HELP')
+            s.send('revert\r')
+            s.wait('Revert · отменить изменения коммита')
+            s.send('/\x1b[200~max_line_length\x1b[201~')
+            s.wait('max_line_length')
+            s.send('\r')
+            s.wait('n/N далее/назад')
+            s.send('\x1b')
+            s.wait('FILES')
         elif what == 'help':
             s.send(':help\r')
             s.wait('Первые шаги')
@@ -1465,6 +1589,24 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
             file = root/'demo.py'
             original = file.read_text()
             s.send(' ffdemo.py\r')
+            s.send(':%d\r')
+            assert file.read_text() == original
+            s.send(':w\r')
+            assert file.read_bytes() == b''
+            s.send('u\x13')
+            assert file.read_text() == original
+            s.send('ldh\x13')
+            assert file.read_text() == original[1:]
+            s.send('udl\x13')
+            assert file.read_text() == 'n' + original[2:]
+            s.send('u0dj\x13')
+            assert file.read_text() == 'number = 42\nprint("result", result)\n'
+            s.send('p\x13')
+            assert file.read_text() == original
+            s.send('dk\x13')
+            assert file.read_text() == original.split('\n', 1)[1]
+            s.send('ugg\x13')
+            assert file.read_text() == original
             s.send('viwr')
             s.wait('Нажмите символ для замены')
             s.send('я\x13')
@@ -1646,6 +1788,98 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
             git('remote', 'remove', 'origin')
             s.send(' gp')
             s.wait('p  Pull · ошибка')
+        elif what == 'git-compare':
+            s.send(' gx')
+            s.wait('Нет конфликтов в индексе')
+            s.send(' gd')
+            s.wait('Сравнить с веткой')
+            s.send('test\r')
+            s.wait('feature/test ↔ main')
+            s.wait('Прогноз Merge · конфликтов 1')
+            s.wait('! Прогноз')
+            s.wait('src/message.txt')
+            s.send('\t')
+            s.wait('< incoming change')
+            s.wait('> local change')
+            s.send('\t')
+            s.wait('! Прогноз')
+            s.send('\r')
+            s.wait('Diff · message.txt')
+            s.wait('incoming text')
+            s.wait('local text')
+            s.send(':restart\r', .5)
+            s.wait('feature/test ↔ main')
+            s.wait('Diff · message.txt')
+            assert s.starts == 2
+            s.send('\x1b')
+            s.wait('! Прогноз')
+            assert not history_git('status', '--porcelain')
+            s.send('m')
+            s.wait('merge feature/test → main')
+            s.send('y')
+            s.wait('Conflicts (1)')
+            s.send(' gx')
+            s.wait('! Конфликт')
+            s.send('\r')
+            s.wait('ours / верх')
+            s.wait('theirs / низ')
+            s.send('\r')
+            s.wait('<<<<<<< HEAD')
+            s.send(' g2')
+            s.wait('Блоки разобраны')
+            s.send('\x13')
+            s.send(' gg')
+            s.wait('Conflicts (1)')
+            s.send('a')
+            s.wait('Staged (1)')
+            s.send('Cy')
+            s.wait('merge · готово')
+            assert history_git('show', 'HEAD:src/message.txt') == 'incoming text'
+            assert not history_git('status', '--porcelain')
+        elif what == 'git-operations':
+            s.send(' gm')
+            s.wait('Merge · влить ветку')
+            s.send('test\r')
+            s.wait('[y/N] merge feature/test')
+            s.wait('Git · project · main')
+            s.send('y')
+            s.wait('Conflicts (1)')
+            s.wait('merge · C продолжить')
+            s.send('\r')
+            s.wait('<<<<<<< HEAD')
+            s.wait('Space g 1')
+            s.send(' g3')
+            s.wait('Блоки разобраны')
+            s.send('\x13')
+            s.send(' gg')
+            s.wait('Conflicts (1)')
+            s.send('a')
+            s.wait('Staged (1)')
+            s.send('C')
+            s.wait('merge --continue')
+            s.send('y')
+            s.wait('merge · готово')
+            assert history_git('show', 'HEAD:src/message.txt') == 'local text\nincoming text'
+            assert len(history_git('log', '-1', '--format=%P').split()) == 2
+            s.send('h')
+            s.wait('p cherry-pick')
+            s.send('v')
+            s.wait('родитель 1')
+            s.send('y')
+            s.wait('revert · готово')
+            assert conflict.read_text() == 'local text\n'
+            s.send('h')
+            s.wait('История · main')
+            s.send('b')
+            s.wait('История ветки')
+            s.send('test\r')
+            s.wait('История · feature/test')
+            s.wait('incoming change')
+            s.send('p')
+            s.wait('[y/N] cherry-pick')
+            s.send('\x1b')
+            assert history_git('branch', '--show-current') == 'main'
+            assert not history_git('status', '--porcelain')
         elif what == 'git-services':
             s.send(' ffsame.txt\rA draft\x1b gr')
             s.wait('Репозитории  3/3')
@@ -2023,7 +2257,7 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
 
 if __name__ == '__main__':
     fonts = ['fonts'] if sys.platform == 'darwin' and not {'TMUX', 'STY'}.intersection(os.environ) else []
-    for what in (sys.argv[1:] or ['memory','shell','projects','sessions','project-search','text-search','explorer-search','file-copy','settings','ruler','paging','scrollbar','docker',*fonts,'resize','help','code-tools','yaml','database','words','external-edit','editor-copy','line-edit','auto-pairs','completion','edit','mouse','tabs','tab-search','no-git','git-init','git-preview','git-review','git-services','git-explorer','git-tree','git-commit','log-copy','python-project','python-dap','python-tty','python-steps','rust']):
+    for what in (sys.argv[1:] or ['memory','shell','projects','sessions','project-search','text-search','explorer-search','file-copy','settings','ruler','paging','scrollbar','docker',*fonts,'resize','help','help-search','code-tools','yaml','database','words','external-edit','editor-copy','shared-copy','line-edit','auto-pairs','completion','edit','mouse','tabs','tab-search','no-git','git-init','git-preview','git-review','git-operations','git-compare','git-services','git-explorer','git-tree','git-commit','log-copy','python-project','python-dap','python-tty','python-steps','rust']):
         with tempfile.TemporaryDirectory() as d:
             project = Path(d) / 'project'
             project.mkdir()

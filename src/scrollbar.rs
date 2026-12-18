@@ -27,8 +27,10 @@ fn scale(pos: usize, from: usize, to: usize) -> usize {
 
 impl Style {
     fn marks(&self, b: &Buffer, height: usize) -> Vec<Option<Mark>> {
-        let mut slots = vec![None; height];
         let len = b.lines.len();
+        // Compress long files, but never stretch short files into the space below EOF.
+        let height = height.min(len);
+        let mut slots = vec![None; height];
         // A click lands on the same error or edit that supplied the color.
         if let Some(color) = self.errors {
             for d in b.diagnostics.iter().filter(|d| d.error) {
@@ -52,8 +54,10 @@ impl Style {
     }
 
     pub fn draw(&self, s: &mut Screen, b: &Buffer, x: usize, height: usize) {
-        let cursor = scale(b.y, b.lines.len(), height);
-        for (i, mark) in self.marks(b, height).into_iter().enumerate() {
+        let marks = self.marks(b, height);
+        let cursor = scale(b.y, b.lines.len(), marks.len());
+        for i in 0..height {
+            let mark = marks.get(i).copied().flatten();
             let (glyph, fg, bg) = match (i == cursor, mark) {
                 (true, Some(m)) => ('▌', m.color, self.cursor),
                 (true, None) => ('█', self.cursor, BG.into()),
@@ -78,9 +82,10 @@ impl App {
         let Some(b) = self.tabs.get_mut(self.tab) else {
             return;
         };
-        let slot = y.saturating_sub(2).min(height - 1);
-        let (row, col) = style.marks(b, height)[slot].map_or_else(
-            || (scale(slot, height, b.lines.len()), 0),
+        let marks = style.marks(b, height);
+        let slot = y.saturating_sub(2).min(marks.len() - 1);
+        let (row, col) = marks[slot].map_or_else(
+            || (scale(slot, marks.len(), b.lines.len()), 0),
             |m| (m.row, m.col),
         );
         b.anchor = None;
@@ -107,6 +112,28 @@ mod tests {
         }
         for slot in 0..25 {
             assert_eq!(scale(scale(slot, 25, 1001), 1001, 25), slot);
+        }
+    }
+
+    #[test]
+    fn short_file_clicks_follow_the_code_and_stop_at_eof() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("short.rs");
+        fs::write(&path, "code\n".repeat(8)).unwrap();
+        let mut app = App::new(tmp.path().into()).unwrap();
+        app.open(&path).unwrap();
+        app.size = (100, 30);
+        let b = &mut app.tabs[0];
+        b.go(3, 0);
+        b.insert("edit");
+        b.set_diagnostics(
+            "rust-analyzer",
+            &[json!({"range":{"start":{"line":5,"character":2}}, "severity":1,"message":"error"})],
+        );
+        for (slot, expected) in [(2, (2, 0)), (3, (3, 0)), (5, (5, 2)), (25, (8, 0))] {
+            app.seek_scrollbar(2 + slot);
+            let b = &app.tabs[0];
+            assert_eq!((b.y, b.x), expected);
         }
     }
 
@@ -140,7 +167,7 @@ mod tests {
         b.go(4, 0);
         b.take_selection(true);
         let style = Settings::default().scrollbar().unwrap();
-        assert_eq!(style.marks(&b, 10)[9].unwrap().row, 3);
+        assert_eq!(style.marks(&b, 10)[3].unwrap().row, 3);
         b.undo();
         assert!(b.changed_rows.is_empty());
     }

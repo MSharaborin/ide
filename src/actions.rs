@@ -1,6 +1,7 @@
 use super::*;
 use Key::*;
 use git::Action;
+use git::operations::{Step, Target};
 
 impl App {
     pub fn close(&mut self, all: bool, force: bool) {
@@ -24,6 +25,10 @@ impl App {
             return;
         }
         if all || self.tabs.is_empty() {
+            if let Err(e) = self.check_git_idle() {
+                self.message = e.to_string();
+                return;
+            }
             if !self.confirm_shell(shell::Action::Quit) {
                 self.exit = true;
             }
@@ -82,8 +87,21 @@ impl App {
         }
         if self.view != View::History {
             self.git.history = None;
-            if matches!(job, Some(runner::Kind::History(_) | runner::Kind::Files)) {
+            if matches!(
+                job,
+                Some(runner::Kind::History(_) | runner::Kind::Files(false))
+            ) {
                 self.git.job = None;
+            }
+        }
+        if self.view != View::Compare {
+            self.git.compare = None;
+            if matches!(
+                job,
+                Some(runner::Kind::Compare(_) | runner::Kind::Files(true))
+            ) {
+                self.git.job = None;
+                self.git.comparing = None;
             }
         }
         self.editor_focus();
@@ -147,6 +165,17 @@ impl App {
         }
         match s {
             _ if s.starts_with("s/") => self.substitution(&s[2..])?,
+            "%d" => {
+                let b = self
+                    .tabs
+                    .get_mut(self.tab)
+                    .ok_or_else(|| io::Error::other("Откройте файл"))?;
+                if b.lines.len() > 1 || !b.line().is_empty() {
+                    let register = editor::Register::Lines(b.lines.join("\n"));
+                    b.replace(0, b.lines.len(), vec![String::new()], (0, 0));
+                    self.remember_register(register);
+                }
+            }
             "w" => self.save()?,
             "wq" => {
                 self.save()?;
@@ -245,6 +274,14 @@ impl App {
 
     fn prompt_key(&mut self, key: Key) -> io::Result<()> {
         let mut p = self.prompt.take().unwrap();
+        if let Ask::GitConfirm(req) = p.ask {
+            if matches!(key, Ch('y' | 'Y' | 'д' | 'Д'))
+                || matches!(key, Mouse(x,y,0) if y+1==self.size.1 && x>=self.size.0.saturating_sub(14) && x<self.size.0.saturating_sub(7))
+            {
+                self.confirm_git(*req)?;
+            }
+            return Ok(());
+        }
         if let Ask::Shell(action) = p.ask {
             if matches!(key, Ch('y' | 'Y' | 'д' | 'Д'))
                 || matches!(key,Mouse(x,y,0) if y+1==self.size.1 && x>=self.size.0.saturating_sub(14) && x<self.size.0.saturating_sub(7))
@@ -258,7 +295,7 @@ impl App {
         }
         if matches!(
             p.ask,
-            Ask::Tabs { .. } | Ask::Explorer | Ask::Repositories(_)
+            Ask::Tabs { .. } | Ask::Explorer | Ask::Repositories(_) | Ask::GitTarget(..)
         ) {
             let (left, width, first, rows) = p.picker_layout(self);
             let explorer = matches!(p.ask, Ask::Explorer);
@@ -283,7 +320,9 @@ impl App {
                     self.prompt = Some(p);
                     return Ok(());
                 };
-                if let Ask::Repositories(picker) = &p.ask {
+                if let Ask::GitTarget(target, names) = &p.ask {
+                    self.select_git_target(*target, &names[index])?;
+                } else if let Ask::Repositories(picker) = &p.ask {
                     self.switch_repository(&picker.repos[index])?;
                 } else if explorer {
                     let path = self.tree.root.join(name);
@@ -439,6 +478,7 @@ impl App {
                 let text = p.text.trim();
                 match p.ask {
                     Ask::Command => self.command(text)?,
+                    Ask::Squash(squash) => self.squash_message(squash, text)?,
                     Ask::OutputSearch => self.log.search_output(&p.text)?,
                     Ask::DockerSearch => self.docker.search(&p.text, false, true)?,
                     Ask::DockerLogSearch => self.docker.log.search_output(&p.text)?,
@@ -565,12 +605,7 @@ impl App {
             _ => (),
         }
         let seq = std::mem::take(&mut self.prefix);
-        if self.view != View::File
-            && matches!(
-                seq.as_str(),
-                " w" | "dd" | "de" | "yy" | "gg" | " db" | " rr" | " dd" | " fs"
-            )
-        {
+        if self.view != View::File && matches!(seq.as_str(), " w" | " db" | " rr" | " dd" | " fs") {
             return Ok(());
         }
         match seq.as_str() {
@@ -641,6 +676,12 @@ impl App {
             " do" => self.debug_step("stepOut")?,
             " dl" => self.debug_step("live")?,
             " gg" => self.git_action(Action::Status)?,
+            " gd" => self.git_targets(Target::Compare)?,
+            " gx" => self.compare(None, false)?,
+            " gm" => self.git_targets(Target::Merge)?,
+            " gM" => self.git_targets(Target::Rebase)?,
+            " g1" | " g2" | " g3" => self.conflict_key(c)?,
+            "[x" | "]x" => self.conflict_key(if seq.starts_with('[') { '[' } else { ']' })?,
             " gr" => self.pick_repository()?,
             " gt" => self.toggle_git_highlight()?,
             " gi" => self.git_action(Action::Init)?,
@@ -662,21 +703,38 @@ impl App {
             " T" => {
                 self.confirm_shell(shell::Action::Stop);
             }
-            "dd" | "de" | "yy" | "gg" if !self.tabs.is_empty() => {
+            "dd" | "de" | "dh" | "dj" | "dk" | "dl" | "yy" | "gg" => {
+                if self.view != View::File || self.focus != Focus::Editor || self.tabs.is_empty() {
+                    return Ok(());
+                }
                 let b = &mut self.tabs[self.tab];
                 match seq.as_str() {
                     "gg" => b.go(0, 0),
-                    "dd" => self.register = Some(b.take_selection(true)),
+                    "dd" => {
+                        let cut = b.take_selection(true);
+                        self.remember_register(cut);
+                    }
+                    "dh" | "dl" => {
+                        if let Some(ch) = b.erase_char(c == 'h') {
+                            self.remember_register(editor::Register::Text(ch.to_string()));
+                        }
+                    }
+                    "dj" | "dk" => {
+                        if let Some(line) = b.cut_neighbor(c == 'j') {
+                            self.remember_register(line);
+                        }
+                    }
                     "de" => {
                         let (y, x) = b.word_end_position();
                         if y > b.y || b.x < b.len() {
                             b.anchor = Some(Selection::Text(y, x));
-                            self.register = Some(b.take_selection(true));
+                            let cut = b.take_selection(true);
+                            self.remember_register(cut);
                         }
                     }
                     _ => {
                         let register = b.take_selection(false);
-                        self.copy_editor(register);
+                        self.copy_register(register);
                     }
                 }
             }
@@ -685,22 +743,27 @@ impl App {
         Ok(())
     }
 
-    fn copy_editor(&mut self, register: editor::Register) {
-        let (editor::Register::Text(text) | editor::Register::Lines(text)) = &register;
-        self.message = match clipboard::copy(text) {
-            Ok(()) => "Скопировано в буфер обмена".into(),
-            Err(e) => {
-                format!("Не удалось скопировать в macOS · {e} · В IDE доступна вставка через p")
-            }
-        };
-        self.register = Some(register);
-    }
-
     fn copy_mouse_selection(&mut self) {
         // Auto-copy still updates both clipboards. Visual P uses the source
         // from before the mouse selected the replacement target.
+        self.refresh_register();
         self.before_mouse_copy = self.register.take();
-        self.copy_editor(self.tabs[self.tab].selected_register());
+        self.copy_register(self.tabs[self.tab].selected_register());
+    }
+
+    fn paste_editor(&mut self, below: bool) {
+        self.refresh_register();
+        if below
+            && self.editor_selection()
+            && let Some(source) = self.before_mouse_copy.take()
+        {
+            self.register = Some(source);
+        }
+        if let Some(source) = &self.register {
+            self.tabs[self.tab].paste(source, below);
+        } else {
+            self.message = "Буфер IDE пуст · ⌘V для вставки из macOS".into();
+        }
     }
 
     pub fn handle(&mut self, key: Key) -> io::Result<()> {
@@ -757,6 +820,13 @@ impl App {
             return self.menu_key(key);
         }
         if self.search.is_none() {
+            if self.panel == Some(Panel::Help)
+                && self.focus == Focus::Panel
+                && self.prefix.is_empty()
+                && self.help.search_key(&key, &mut self.panel_scroll)
+            {
+                return Ok(());
+            }
             if self.shell_mouse(&key)? {
                 return Ok(());
             }
@@ -871,22 +941,26 @@ impl App {
                 }
                 Ch('y') | Ctrl('c') if b.anchor.is_some() => {
                     let register = b.take_selection(false);
-                    self.copy_editor(register);
+                    self.copy_register(register);
                     return Ok(());
                 }
                 Ch('d' | 'x') | Delete if b.anchor.is_some() => {
-                    self.register = Some(b.take_selection(true));
+                    let cut = b.take_selection(true);
+                    self.remember_register(cut);
                     return Ok(());
                 }
-                Ch('P') if !self.insert && b.anchor.is_some() => {
-                    if let Some(source) = self.before_mouse_copy.take() {
-                        self.register = Some(source);
+                Paste(text) if !self.insert => {
+                    if !text.is_empty() {
+                        if b.anchor.is_some() {
+                            b.replace_at_cursor(&text);
+                        } else {
+                            b.insert(&text);
+                        }
                     }
-                    if let Some(source) = &self.register {
-                        b.paste(source, true);
-                    } else {
-                        self.message = "Буфер IDE пуст".into();
-                    }
+                    return Ok(());
+                }
+                Ch('p' | 'P') if !self.insert => {
+                    self.paste_editor(key == Ch('P'));
                     return Ok(());
                 }
                 Ch(c @ ('<' | '>')) if !self.insert && b.anchor.is_some() => {
@@ -1020,6 +1094,9 @@ impl App {
                 Ch('g') if self.view != View::File && self.focus == Focus::Editor => {
                     self.prefix.push('g');
                     return Ok(());
+                }
+                Tab if self.view == View::Compare && self.panel.is_none() => {
+                    return self.review_key(key);
                 }
                 Tab if self.view != View::File && self.panel.is_none() => {
                     self.cycle_view(false);
@@ -1193,11 +1270,6 @@ impl App {
             Ch('$') => b.x = b.len(),
             Ch('G') => b.go(b.lines.len() - 1, 0),
             Ch(c @ ('d' | 'y' | 'g' | '<' | '>' | '[' | ']')) => self.prefix.push(c),
-            Ch('p' | 'P') => {
-                if let Some(s) = &self.register {
-                    b.paste(s, key == Ch('P'))
-                }
-            }
             Ch('x') | Delete if b.x < b.len() => b.erase(false),
             Ch('u') => b.undo(),
             Ctrl('r') => b.redo(),
@@ -1279,12 +1351,29 @@ impl App {
             Ch('1') => self.git.filter_changes(Some(Group::Staged)),
             Ch('2') => self.git.filter_changes(Some(Group::Unstaged)),
             Ch('3') => self.git.filter_changes(Some(Group::Untracked)),
+            Ch('4') => self.git.filter_changes(Some(Group::Conflicts)),
+            Ch('x') => self.compare(None, false)?,
+            Ch('m') => self.git_targets(Target::Merge)?,
+            Ch('M') => self.git_targets(Target::Rebase)?,
+            Ch('C') => self.git_step(Step::Continue)?,
+            Ch('A') => self.git_step(Step::Abort)?,
+            Ch('S') => self.git_step(Step::Skip)?,
+            Ch('O' | 'T') => self.choose_conflict_file(key == Ch('O'))?,
             Ch('i') => self.git_action(Action::Init)?,
             Ch('s') => self.git_action(Action::Toggle)?,
             Ch('a') => self.git_action(Action::Stage)?,
             Ch('u') => self.git_action(Action::Unstage)?,
             Ch('h') => self.git_action(Action::History(0))?,
             Enter if self.git.selected().is_none() => self.git.toggle_folder(),
+            Enter | Ch('o' | 'd' | 'D')
+                if matches!(self.git.selected(), Some((Group::Conflicts, _))) =>
+            {
+                if matches!(key, Ch('d' | 'D')) {
+                    self.inspect_conflict()?;
+                } else {
+                    self.open_conflict()?
+                }
+            }
             Ch('d') | Enter => self.git_action(Action::Diff(
                 self.git
                     .selected()

@@ -8,6 +8,8 @@ use std::{
 };
 use tempfile::tempdir;
 
+mod git_operations;
+
 #[test]
 fn unicode_history_and_disk_conflict() {
     let dir = tempdir().unwrap();
@@ -1351,6 +1353,41 @@ fn visual_word_selection_forward_backward_and_across_lines() {
 }
 
 #[test]
+fn percent_delete_clears_only_the_current_buffer_in_one_undo_step() {
+    let dir = tempdir().unwrap();
+    let other = dir.path().join("other.txt");
+    let path = dir.path().join("demo.txt");
+    let original = "первая\r\n\r\nтретья\r\n";
+    fs::write(&other, "keep").unwrap();
+    fs::write(&path, original).unwrap();
+    let mut app = App::new(dir.path().into()).unwrap();
+    app.open(&other).unwrap();
+    app.open(&path).unwrap();
+    app.tabs[1].go(2, 3);
+    for _ in 0..2 {
+        for ch in ":%d".chars() {
+            press(&mut app, Key::Ch(ch));
+        }
+        press(&mut app, Key::Enter);
+    }
+    let b = &app.tabs[1];
+    assert_eq!(b.lines, [""]);
+    assert_eq!((b.y, b.x), (0, 0));
+    assert!(b.dirty());
+    assert!(matches!(&app.register, Some(editor::Register::Lines(s)) if s == "первая\n\nтретья\n"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    assert_eq!(app.tabs[0].line(), "keep");
+    press(&mut app, Key::Ch('u'));
+    let b = &app.tabs[1];
+    assert_eq!(b.lines.join("\r\n"), original);
+    assert_eq!((b.y, b.x), (2, 3));
+    assert!(!b.dirty());
+    press(&mut app, Key::Ctrl('r'));
+    press(&mut app, Key::Ctrl('s'));
+    assert!(fs::read(path).unwrap().is_empty());
+}
+
+#[test]
 fn word_end_selects_name_without_parentheses_and_pastes_below() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("demo.py");
@@ -1386,6 +1423,70 @@ fn word_end_selects_name_without_parentheses_and_pastes_below() {
         app.handle(Key::Ch(c)).unwrap();
     }
     assert_eq!(app.tabs[0].line(), "()");
+}
+
+#[test]
+fn dh_and_dl_cut_a_single_character_without_joining_lines() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("chars.txt");
+    fs::write(&path, "top\nя界!\n\nend").unwrap();
+    let mut app = App::new(dir.path().into()).unwrap();
+    app.open(&path).unwrap();
+    for (motion, x, cut, remaining, cursor) in [
+        ('h', 1, "я", "界!", 0),
+        ('l', 1, "界", "я!", 1),
+        ('h', 3, "!", "я界", 2),
+    ] {
+        app.tabs[0].go(1, x);
+        app.handle(Key::Ch('d')).unwrap();
+        app.handle(Key::Ch(motion)).unwrap();
+        let b = &app.tabs[0];
+        assert_eq!((b.line(), b.y, b.x), (remaining, 1, cursor));
+        assert!(matches!(&app.register, Some(editor::Register::Text(s)) if s == cut));
+        app.handle(Key::Ch('u')).unwrap();
+        let b = &app.tabs[0];
+        assert_eq!((b.line(), b.y, b.x), ("я界!", 1, x));
+        assert!(!b.dirty());
+    }
+    for (y, x, motion) in [(1, 0, 'h'), (1, 3, 'l'), (2, 0, 'h'), (2, 0, 'l')] {
+        app.tabs[0].go(y, x);
+        app.handle(Key::Ch('d')).unwrap();
+        app.handle(Key::Ch(motion)).unwrap();
+        assert!(!app.tabs[0].dirty());
+        assert!(matches!(&app.register, Some(editor::Register::Text(s)) if s == "!"));
+    }
+}
+
+#[test]
+fn dj_and_dk_cut_only_the_neighbor_and_keep_the_cursor_on_the_same_text() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("lines.txt");
+    fs::write(&path, "верх\r\nцентр\r\nниз\r\n").unwrap();
+    let mut app = App::new(dir.path().into()).unwrap();
+    app.open(&path).unwrap();
+    app.tabs[0].go(1, 3);
+    for (motion, cut, remaining, cursor) in [
+        ('j', "низ", ["верх", "центр", ""], 1),
+        ('k', "верх", ["центр", "низ", ""], 0),
+    ] {
+        app.handle(Key::Ch('d')).unwrap();
+        app.handle(Key::Ch(motion)).unwrap();
+        let b = &app.tabs[0];
+        assert_eq!(b.lines, remaining);
+        assert_eq!((b.y, b.x), (cursor, 3));
+        assert!(matches!(&app.register, Some(editor::Register::Lines(s)) if s == cut));
+        app.handle(Key::Ch('u')).unwrap();
+        let b = &app.tabs[0];
+        assert_eq!((b.y, b.x), (1, 3));
+        assert!(!b.dirty());
+    }
+    for (y, motion) in [(0, 'k'), (2, 'j'), (3, 'j')] {
+        app.tabs[0].go(y, 0);
+        app.handle(Key::Ch('d')).unwrap();
+        app.handle(Key::Ch(motion)).unwrap();
+        assert!(!app.tabs[0].dirty());
+        assert!(matches!(&app.register, Some(editor::Register::Lines(s)) if s == "верх"));
+    }
 }
 
 #[test]
@@ -1901,8 +2002,10 @@ fn keep_current_tab_protects_edits_and_never_exits() {
 #[test]
 fn keep_current_tab_includes_git_views() {
     let (_temp, mut a, path, _) = review_fixture();
-    for view in [View::Diff, View::History, View::File] {
+    for view in [View::Diff, View::History, View::Compare, View::File] {
         a.open(&path).unwrap();
+        a.compare(None, false).unwrap();
+        drain(&mut a);
         action(&mut a, Action::History(0));
         press(&mut a, Key::Enter);
         press(&mut a, Key::Enter);
@@ -1910,13 +2013,15 @@ fn keep_current_tab_includes_git_views() {
         a.select_view(match view {
             View::File => 0,
             View::History => 1,
-            View::Diff => 2,
+            View::Compare => 2,
+            View::Diff => 3,
         });
         press(&mut a, Key::Ch(' '));
         press(&mut a, Key::Ch('Q'));
         assert!(a.view == view && !a.exit);
         assert_eq!(a.tabs.len(), usize::from(view == View::File));
         assert_eq!(a.git.history.is_some(), view == View::History);
+        assert_eq!(a.git.compare.is_some(), view == View::Compare);
         assert_eq!(a.git.diff.is_some(), view == View::Diff);
     }
 }

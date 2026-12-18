@@ -7,7 +7,7 @@ use serde_json::Value;
 use std::{process::Command, sync::mpsc::TryRecvError};
 
 impl App {
-    fn check_git(&self) -> io::Result<()> {
+    pub(crate) fn check_git(&self) -> io::Result<()> {
         if !self.git.root.join(".git").exists() {
             return Err(io::Error::other(
                 "В этой папке нет репозитория Git · Space g i создать",
@@ -38,11 +38,16 @@ impl App {
 
     pub fn begin_commit(&mut self) -> io::Result<()> {
         self.check_git()?;
+        if self.git.progress.is_some() {
+            return Err(io::Error::other(
+                "Операция Git приостановлена · C продолжить · A отменить",
+            ));
+        }
         if self
             .git
             .job
             .as_ref()
-            .is_some_and(|job| !matches!(job.kind, Kind::Status | Kind::Index { .. }))
+            .is_some_and(|job| !matches!(job.kind, Kind::Status(None) | Kind::Index { .. }))
         {
             return Err(io::Error::other("Git занят"));
         }
@@ -69,10 +74,43 @@ impl App {
             }
             return Err(e);
         }
+        if self.git.progress.is_some()
+            && matches!(
+                action,
+                Action::Pull
+                    | Action::Push
+                    | Action::Switch(_)
+                    | Action::Create(_)
+                    | Action::Commit(_)
+            )
+        {
+            return Err(io::Error::other(
+                "Операция Git приостановлена · C продолжить · A отменить",
+            ));
+        }
+        if matches!(action, Action::Stage | Action::Toggle)
+            && self
+                .tabs
+                .iter()
+                .any(|b| b.dirty() && self.git.selected_conflict(&b.path))
+        {
+            return Err(io::Error::other(
+                "Сначала сохраните решение конфликта · Ctrl+S",
+            ));
+        }
         if matches!(action, Action::Pull | Action::Switch(_) | Action::Create(_))
             && (self.tabs.iter().any(Buffer::dirty) || self.job.is_some())
         {
             return Err(io::Error::other("Сохраните файлы и завершите запуск"));
+        }
+        if matches!(action, Action::History(_))
+            && self
+                .git
+                .job
+                .as_ref()
+                .is_none_or(|job| matches!(job.kind, Kind::Status(_)))
+        {
+            self.git.history_ref = None;
         }
         if !matches!(action, Action::Status) || self.git.job.is_none() {
             self.git.start(action)?;
@@ -106,6 +144,29 @@ impl App {
                     let kind = self.git.job.take().unwrap().kind;
                     let refresh_diff = std::mem::take(&mut self.git.refresh_diff);
                     match kind {
+                        Kind::Compare(phase) => {
+                            if let Err(e) = self.comparison_result(phase, code) {
+                                self.restoring.compare = None;
+                                self.message = e.to_string();
+                            }
+                        }
+                        Kind::Targets(target) if code == 0 => self.show_targets(target),
+                        Kind::CheckGit | Kind::SquashRange | Kind::SquashObject => {
+                            let result = if code != 0 || self.git.raw.is_empty() {
+                                Err(io::Error::other("Ошибка Git · см. журнал"))
+                            } else if matches!(kind, Kind::CheckGit) {
+                                self.git.status();
+                                self.execute_checked_git()
+                            } else {
+                                self.git.squash_next(kind)
+                            };
+                            if let Err(e) = result {
+                                self.git.plan = None;
+                                self.git.sync = None;
+                                self.git.log.push(&e.to_string());
+                                self.message = e.to_string();
+                            }
+                        }
                         Kind::GitInit | Kind::Remotes if code == 0 => {
                             let connected = matches!(kind, Kind::Remotes)
                                 && self
@@ -139,16 +200,16 @@ impl App {
                             self.git.log.push(&self.message);
                             self.git.start(Action::Status)?;
                         }
-                        Kind::Status if code == 0 && !self.git.raw.is_empty() => {
+                        Kind::Status(after) if code == 0 && !self.git.raw.is_empty() => {
                             self.git.status();
-                            if refresh_diff && let Some(d) = &self.git.diff {
+                            if let Some(next) = after {
+                                self.git.start(match next {
+                                    git::AfterStatus::Targets(target) => Action::Targets(target),
+                                    git::AfterStatus::History => Action::History(0),
+                                })?;
+                            } else if refresh_diff && let Some(d) = &self.git.diff {
                                 let mut source = d.source.clone();
-                                source.untracked = source.version == diff::Version::Work
-                                    && self
-                                        .git
-                                        .files
-                                        .iter()
-                                        .any(|f| f.path == source.path && f.status == "??");
+                                source.update_untracked(&self.git.files);
                                 self.git.start(Action::Inspect(source))?;
                                 self.git.refresh_diff = true;
                             }
@@ -230,6 +291,10 @@ impl App {
                             if let Some((_, hunk)) = &restored {
                                 diff.select(*hunk);
                             }
+                            if !refresh_diff && restored.is_none() {
+                                self.git.diff_from_compare =
+                                    self.view == View::Compare && self.panel.is_none();
+                            }
                             self.git.diff = Some(diff);
                             if !refresh_diff
                                 && (restored.is_none() || self.restoring.active == Some(View::Diff))
@@ -259,8 +324,13 @@ impl App {
                                 self.message = format!("Git · exit {code}");
                             }
                         }
-                        Kind::Files if code == 0 => {
-                            if let Some(history) = self.git.history.as_mut() {
+                        Kind::Files(comparing) if code == 0 => {
+                            let history = if comparing {
+                                self.git.compare.as_mut().and_then(|c| c.log.as_mut())
+                            } else {
+                                self.git.history.as_mut()
+                            };
+                            if let Some(history) = history {
                                 let files = self
                                     .git
                                     .raw

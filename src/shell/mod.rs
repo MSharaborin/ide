@@ -241,11 +241,11 @@ impl App {
             if matches!(key, Key::Release(..)) {
                 let text = selection.text(&sh.grid);
                 if !text.is_empty() {
-                    self.register = Some(editor::Register::Text(text.clone()));
+                    let register = editor::Register::Text(text);
                     if self.settings.0["terminal"]["copy_on_select"] != false {
-                        clipboard::copy(&text)?;
-                        self.message = "Скопировано в буфер обмена".into();
+                        self.copy_register(register);
                     } else {
+                        self.remember_register(register);
                         self.message = "Скопировано в IDE · p".into();
                     }
                 }

@@ -10,6 +10,8 @@ pub enum Version {
     Work,
     Index,
     Commit(String),
+    Branch { reference: String, work: bool },
+    Conflict,
 }
 
 #[derive(Clone)]
@@ -20,6 +22,15 @@ pub struct Source {
 }
 
 impl Source {
+    pub fn update_untracked(&mut self, files: &[crate::git::File]) {
+        self.untracked = matches!(
+            self.version,
+            Version::Work | Version::Branch { work: true, .. }
+        ) && files
+            .iter()
+            .any(|f| f.path == self.path && f.status == "??");
+    }
+
     pub fn command(&self) -> Command {
         let mut cmd = command();
         if let Version::Commit(id) = &self.version {
@@ -37,6 +48,11 @@ impl Source {
             }
             if self.untracked {
                 cmd.arg("--no-index");
+            } else if let Version::Branch { reference, work } = &self.version {
+                cmd.arg(reference);
+                if !work {
+                    cmd.arg("HEAD");
+                }
             }
         }
         cmd.args([
@@ -47,8 +63,17 @@ impl Source {
             "--src-prefix=a/",
             "--dst-prefix=b/",
             "--unified=3",
-            "--",
         ]);
+        if self.version == Version::Conflict {
+            for stage in [":2:", ":3:"] {
+                let mut blob = std::ffi::OsString::from(stage);
+                blob.push(&self.path);
+                cmd.arg(blob);
+            }
+            cmd.arg("--");
+            return cmd;
+        }
+        cmd.arg("--");
         if self.untracked {
             cmd.arg("/dev/null");
         }
@@ -91,7 +116,7 @@ impl Diff {
         let mut rows: Vec<Row> = vec![];
         let mut hunks = vec![];
         let (mut left, mut right, mut offset, mut pair) = (0, 0, 0, 0);
-        let mut writable = !matches!(source.version, Version::Commit(_));
+        let mut writable = matches!(source.version, Version::Work | Version::Index);
         let mut note = String::new();
         let mut headers = 0;
         let mut added = false;

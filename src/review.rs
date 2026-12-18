@@ -7,10 +7,12 @@ pub enum View {
     File,
     Diff,
     History,
+    Compare,
 }
 
 pub struct Commit {
     pub id: String,
+    pub merge: bool,
     pub date: String,
     pub author: String,
     pub subject: String,
@@ -30,12 +32,17 @@ impl History {
             .split(|&b| b == 0)
             .map(|s| String::from_utf8_lossy(s).into_owned());
         let mut commits = vec![];
-        while let (Some(id), Some(date), Some(author), Some(subject)) =
-            (fields.next(), fields.next(), fields.next(), fields.next())
-        {
+        while let (Some(id), Some(parents), Some(date), Some(author), Some(subject)) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) {
             if id.len() >= 8 && id.bytes().all(|c| c.is_ascii_hexdigit()) {
                 commits.push(Commit {
                     id,
+                    merge: parents.contains(' '),
                     date,
                     author,
                     subject,
@@ -106,6 +113,16 @@ impl App {
                 .into(),
             );
         }
+        if let Some(c) = &self.git.compare {
+            labels.push(
+                if c.reference.is_some() {
+                    "Сравнение"
+                } else {
+                    "Конфликты"
+                }
+                .into(),
+            );
+        }
         if let Some(d) = &self.git.diff {
             labels.push(format!("Diff · {}", name(&d.source.path)));
         }
@@ -134,7 +151,12 @@ impl App {
         match self.view {
             View::File => self.tab,
             View::History => self.tabs.len(),
-            View::Diff => self.tabs.len() + usize::from(self.git.history.is_some()),
+            View::Compare => self.tabs.len() + usize::from(self.git.history.is_some()),
+            View::Diff => {
+                self.tabs.len()
+                    + usize::from(self.git.history.is_some())
+                    + usize::from(self.git.compare.is_some())
+            }
         }
     }
     pub fn select_view(&mut self, i: usize) {
@@ -143,6 +165,10 @@ impl App {
             View::File
         } else if i == self.tabs.len() && self.git.history.is_some() {
             View::History
+        } else if i == self.tabs.len() + usize::from(self.git.history.is_some())
+            && self.git.compare.is_some()
+        {
+            View::Compare
         } else if self.git.diff.is_some() {
             View::Diff
         } else {
@@ -153,6 +179,7 @@ impl App {
     pub fn cycle_view(&mut self, back: bool) {
         let n = self.tabs.len()
             + usize::from(self.git.history.is_some())
+            + usize::from(self.git.compare.is_some())
             + usize::from(self.git.diff.is_some());
         if n > 0 {
             self.select_view((self.view_index() + if back { n - 1 } else { 1 }) % n)
@@ -178,8 +205,14 @@ impl App {
         let mut return_to_history = false;
         if self.view == View::Diff {
             if let Some(d) = self.git.diff.take() {
+                if self.git.diff_from_compare && self.git.compare.is_some() {
+                    self.show_review(View::Compare);
+                    return;
+                }
                 return_to_history = matches!(d.source.version, Version::Commit(_))
             }
+        } else if self.view == View::Compare {
+            self.git.compare = None;
         } else {
             self.git.history = None;
         }
@@ -236,6 +269,13 @@ impl App {
             return Ok(());
         }
         let key = match key {
+            Mouse(x, 2, 0) if x < 12 && d.source.version == Version::Conflict => Enter,
+            Mouse(x, 2, 0) if x < 24 && d.source.version == Version::Conflict => {
+                Ch(if x < 18 { 'O' } else { 'T' })
+            }
+            Mouse(x, 2, 0) if x < 12 && matches!(d.source.version, Version::Branch { .. }) => {
+                Ch('m')
+            }
             Mouse(x, 2, 0) if x < 12 => Ch('s'),
             Mouse(x, 2, 0) if x < 24 => Ch('x'),
             Mouse(x, 2, 0) if x < 30 => Ch('['),
@@ -243,6 +283,16 @@ impl App {
             other => other,
         };
         match key {
+            Enter | Ch('o' | 'O' | 'T') if d.source.version == Version::Conflict => {
+                let path = d.source.path.clone();
+                self.conflict_view(&path, key)?;
+            }
+            Ch('m') => {
+                if let Version::Branch { reference, .. } = &d.source.version {
+                    let name = reference.clone();
+                    self.merge_comparison(&name)?;
+                }
+            }
             Ch('o') => {
                 let path = d.source.path.clone();
                 self.edit_git_file(path)?;
@@ -301,11 +351,28 @@ impl App {
             .git
             .job
             .as_ref()
-            .is_some_and(|job| matches!(job.kind, runner::Kind::Files))
+            .is_some_and(|job| matches!(job.kind, runner::Kind::Files(_)))
         {
             return Ok(());
         }
-        let Some(h) = self.git.history.as_mut() else {
+        let comparing = self.view == View::Compare;
+        let load_page = if comparing {
+            Action::CompareLog
+        } else {
+            Action::History
+        };
+        if comparing && key == Tab {
+            if let Some(c) = &mut self.git.compare {
+                c.log = None;
+            }
+            return Ok(());
+        }
+        let history = if comparing {
+            self.git.compare.as_mut().and_then(|c| c.log.as_mut())
+        } else {
+            self.git.history.as_mut()
+        };
+        let Some(h) = history else {
             return Ok(());
         };
         let key = match key {
@@ -334,15 +401,19 @@ impl App {
                 }
             }
             Back | Left | Esc if h.files.is_some() => h.files = None,
+            Back | Esc if comparing => self.git.compare.as_mut().unwrap().log = None,
             Back | Esc => self.close_review(),
-            Ch('r') => self.git.start(Action::History(0))?,
+            Ch('p' | 's' | 'v' | 'b') if comparing => (),
+            Ch('b') if h.files.is_none() => self.git_targets(git::operations::Target::History)?,
+            Ch(c @ ('p' | 's' | 'v')) if h.files.is_none() => self.history_operation(c)?,
+            Ch('r') => self.git.start(load_page(0))?,
             Ch(']') if h.more && h.files.is_none() => {
                 let page = h.page + 1;
-                self.git.start(Action::History(page))?
+                self.git.start(load_page(page))?
             }
             Ch('[') if h.page > 0 && h.files.is_none() => {
                 let page = h.page - 1;
-                self.git.start(Action::History(page))?
+                self.git.start(load_page(page))?
             }
             Enter | Right => {
                 let Some(commit) = h.commits.get(h.selected) else {
@@ -358,7 +429,7 @@ impl App {
                         }))?
                     }
                 } else {
-                    self.git.start(Action::Files(id))?
+                    self.git.start(Action::Files(id, comparing))?
                 }
             }
             _ => {
@@ -380,6 +451,10 @@ impl App {
         let height = self.layout().1.saturating_sub(3);
         match (self.view, key) {
             (_, Key::Ch('q')) | (View::Diff, Key::Esc | Key::Back) => self.close_review(),
+            (View::Compare, key) if self.git.compare.as_ref().is_some_and(|c| c.log.is_some()) => {
+                self.history_key(key, height)?
+            }
+            (View::Compare, key) => self.comparison_key(key, height)?,
             (View::History, key) => self.history_key(key, height)?,
             (View::Diff, key) => self.diff_key(key, height)?,
             _ => (),

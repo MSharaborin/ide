@@ -351,10 +351,15 @@ impl App {
             self.draw_review(&mut s, bottom);
         } else if let Some(b) = self.tabs.get_mut(self.tab) {
             let height = bottom - 2;
+            let conflicts = self.git.conflicted(&b.path);
             let gutter = gutter_width(b.lines.len());
             let code = side + gutter;
             if !reading_help {
                 b.follow(height, w - code);
+            }
+            // After a resize or a centered jump, keep short files aligned with the track.
+            if b.lines.len() <= height {
+                b.top = 0;
             }
             // The first cell beyond the limit is measured from the start of the code.
             let limit = self.settings.max_line_length();
@@ -400,6 +405,12 @@ impl App {
                     && b.selected_rows().contains(&row)
                 {
                     24
+                } else if conflicts && let Some(marker) = git::conflicts::marker(line.as_bytes()) {
+                    match marker {
+                        b'<' => 24,
+                        b'>' => 22,
+                        _ => 58,
+                    }
                 } else if stopped {
                     58
                 } else if row == b.y {
@@ -622,6 +633,7 @@ impl App {
             match self.focus {
                 Focus::Editor if self.view == View::Diff => " DIFF   ",
                 Focus::Editor if self.view == View::History => " LOG    ",
+                Focus::Editor if self.view == View::Compare => " COMPARE",
                 Focus::Editor => " NORMAL ",
                 Focus::Tree => " FILES  ",
                 Focus::Panel => " PANEL  ",
@@ -728,6 +740,16 @@ impl App {
                 Version::Work => "Индекс → рабочая копия".to_string(),
                 Version::Index => "HEAD → индекс".to_string(),
                 Version::Commit(id) => format!("{} · только чтение", &id[..8]),
+                Version::Conflict => "Конфликт · ours ↔ theirs".into(),
+                Version::Branch { reference, work } => format!(
+                    "{} ↔ {}",
+                    git::operations::short_ref(reference),
+                    if *work {
+                        "На диске"
+                    } else {
+                        &self.git.branch
+                    }
+                ),
             };
             s.text(
                 9,
@@ -737,6 +759,10 @@ impl App {
                 BAR,
                 &format!("{from}   {}", d.source.path.display()),
             );
+        } else if self.view == View::Compare
+            && let Some(c) = &self.git.compare
+        {
+            s.text(9, h - 2, w - 9, CYAN, BAR, &c.title(&self.git.branch));
         } else if self.view == View::History {
             s.text(
                 9,
@@ -744,7 +770,14 @@ impl App {
                 w - 9,
                 TEXT,
                 BAR,
-                &format!("История · {}", self.git.branch),
+                &format!(
+                    "История · {}",
+                    self.git
+                        .history_ref
+                        .as_deref()
+                        .map(git::operations::short_ref)
+                        .unwrap_or(&self.git.branch)
+                ),
             );
         } else if let Some(b) = self.tabs.get(self.tab) {
             s.text(
@@ -775,6 +808,15 @@ impl App {
             " ↑ ↓ выбор   Tab/Enter вставить путь   Ctrl+E скрыть   Esc NORMAL"
         } else if self.completion.is_some() && self.insert {
             " ↑ ↓ выбор   Enter принять   Ctrl+E скрыть   Esc NORMAL"
+        } else if self.focus == Focus::Editor
+            && self.view == View::File
+            && !self.insert
+            && self
+                .tabs
+                .get(self.tab)
+                .is_some_and(|b| self.git.conflicted(&b.path))
+        {
+            " Space g 1 верх   2 низ   3 обе   [x / ]x конфликты   Ctrl+S сохранить   Space g g → a в индекс"
         } else if self.panel == Some(Panel::Git) && self.focus != Focus::Panel {
             " Git · просмотр   Space g r репозитории   Space g g управление   Esc закрыть"
         } else if self.insert {
@@ -785,14 +827,22 @@ impl App {
             " P заменить из буфера   r символ   ~ регистр   y/Ctrl+C копировать   iw слово   d вырезать   < > отступ   Esc снять"
         } else if reading_help {
             if w < 72 {
-                " ← → раздел   ↑ ↓ текст   PgUp/Dn   Esc назад"
+                " / поиск  n/N  ← → раздел  ↑ ↓ текст  Esc назад"
             } else {
-                " ← → раздел   ↑ ↓ прокрутка   PgUp/PgDn листать   Home/End   Esc назад"
+                " / или Ctrl+F поиск   n/N далее/назад   ← → раздел   ↑ ↓ прокрутка   PgUp/PgDn листать   Home/End   Esc назад"
             }
         } else if self.focus == Focus::Tree {
             " / поиск файла   S Source   T тесты   Space p v venv   v отметить   y копировать   p вставить   a файл   A папка   r имя   D удалить   Space h помощь"
         } else if self.panel == Some(Panel::Git) && self.focus == Focus::Panel {
-            " R репозитории  b ветки  f fetch  p pull  P push  c коммит  o открыть  s переключить  a stage  u unstage  i init/origin  0 все  1 Staged  2 Unstaged  3 Untracked  h история"
+            if self.git.progress == Some(git::operations::Operation::Merge) {
+                " d сравнить  Enter решить  O ours  T theirs  a в индекс  C продолжить  A отменить  4 конфликты  r обновить"
+            } else if self.git.progress.is_some() {
+                " d сравнить  Enter решить  O ours  T theirs  a в индекс  C продолжить  A отменить  S пропустить  4 конфликты"
+            } else if self.git.files.iter().any(git::File::conflicted) {
+                " d сравнить  Enter решить  O ours  T theirs  a в индекс  4 конфликты  r обновить"
+            } else {
+                " R репозитории  b ветки  Space g d сравнить  x конфликты  m merge  M rebase  h история  f fetch  p pull  P push  c коммит  o открыть  s переключить  a stage  u unstage  i init/origin  0 все  1 Staged  2 Unstaged  3 Untracked"
+            }
         } else if self.docker_focused() {
             if self.docker.logs_focused {
                 " Tab контейнеры   / поиск   n/N далее   v/V выделить   y копировать   G вниз   f поток   r обновить   Space D к коду"
@@ -808,10 +858,32 @@ impl App {
             && !self.debug.paused
         {
             " Выделите мышью для копирования   PgUp/PgDn прокрутка   Esc закрыть"
+        } else if self.view == View::Compare
+            && let Some(c) = &self.git.compare
+        {
+            if c.log.is_some() {
+                " Tab к сравнению   < выбранная ветка   > текущая ветка   Enter открыть   [ ] страницы   Esc назад"
+            } else if c.reference.is_none() || c.files.get(c.selected).is_some_and(|f| f.conflict) {
+                " Enter сравнить стороны   o решить в редакторе   O ours   T theirs   r обновить   Esc назад"
+            } else {
+                " Enter Diff   Tab коммиты   w правки на диске   b ветка   m merge   o открыть   r обновить   Esc назад"
+            }
+        } else if self.view == View::Diff
+            && self
+                .git
+                .diff
+                .as_ref()
+                .is_some_and(|d| d.source.version == Version::Conflict)
+        {
+            " Enter решить в редакторе   O весь файл ours   T весь файл theirs   [ ] фрагменты   Esc назад"
         } else if self.view == View::Diff {
             " o редактировать   [ ] фрагменты   ↑ ↓ строки   ← → сдвиг   r обновить   Esc назад"
         } else if self.view == View::History {
-            " Enter открыть   o редактировать файл   ↑ ↓ выбор   [ ] страницы   r обновить   Esc назад"
+            if self.git.history.as_ref().is_some_and(|h| h.files.is_some()) {
+                " Enter Diff   o редактировать файл   Esc назад"
+            } else {
+                " b история ветки   p cherry-pick   s squash до HEAD   v revert   Enter файлы   [ ] страницы   r обновить   Esc назад"
+            }
         } else if self.debug.in_history() {
             " ИСТОРИЯ · Space d l к текущей паузе   Shift+F10 / F10 шаги   Shift+F8 / F8 точки"
         } else if self.panel == Some(Panel::Debug) && self.debug.paused {
@@ -826,6 +898,29 @@ impl App {
         if self.resize.is_some() {
             s.cursor = None;
             s.line(h - 1, CYAN, SELECT, &self.resize_hint());
+        } else if reading_help
+            && let Some(find) = &self.help.search
+            && find.typing
+        {
+            let hint = if w >= 84 {
+                "  ↑ ↓ выбор   Enter читать   Esc отмена"
+            } else {
+                ""
+            };
+            let suffix = format!("  {}{hint} ", find.counter());
+            let label = " Поиск HELP  ";
+            let room = w.saturating_sub(columns(label) + columns(&suffix) + 1);
+            let text = format!("{label}{}", path_tail(&find.query, room));
+            s.line(h - 1, TEXT, SELECT, &text);
+            s.text(
+                w - columns(&suffix),
+                h - 1,
+                columns(&suffix),
+                CYAN,
+                SELECT,
+                &suffix,
+            );
+            s.cursor = Some((columns(&text), h - 1));
         } else if let Some(search) = &self.search {
             self.draw_search(&mut s, search);
         } else if self.menu.is_some() {
@@ -851,11 +946,14 @@ impl App {
         } else if let Some(p) = &self.prompt
             && matches!(
                 p.ask,
-                Ask::Tabs { .. } | Ask::Explorer | Ask::Repositories(_)
+                Ask::Tabs { .. } | Ask::Explorer | Ask::Repositories(_) | Ask::GitTarget(..)
             )
         {
             self.draw_picker(&mut s, p);
         } else if let Some(p) = &self.prompt {
+            if matches!(p.ask, Ask::GitConfirm(_) | Ask::Squash(_)) {
+                s.line(h - 2, CYAN, BAR, &format!(" Git · {}", self.git.label()));
+            }
             if matches!(p.ask, Ask::Origin) {
                 s.text(
                     9,
@@ -866,7 +964,7 @@ impl App {
                     "Enter добавить · Esc пропустить · HTTPS или SSH · Ctrl+U очистить",
                 );
             }
-            let label = if matches!(p.ask, Ask::Venv | Ask::Origin) {
+            let label = if matches!(p.ask, Ask::Venv | Ask::Origin | Ask::Squash(_)) {
                 format!(
                     " {} {}",
                     p.label,
@@ -876,7 +974,7 @@ impl App {
                 format!(" {} {}", p.label, p.text)
             };
             s.line(h - 1, TEXT, SELECT, &label);
-            if matches!(p.ask, Ask::Discard | Ask::Shell(_)) {
+            if matches!(p.ask, Ask::Discard | Ask::Shell(_) | Ask::GitConfirm(_)) {
                 s.text(w - 14, h - 1, 7, BG, RED, " [Да] ");
                 s.text(w - 7, h - 1, 7, TEXT, BAR, " [Нет] ");
                 s.cursor = None;
@@ -921,7 +1019,7 @@ impl App {
         } else if self.prefix == " r" {
             s.line(h - 1, BLUE, BG, " Space r   r запуск   s стоп   o OUTPUT   Тесты · a все   f файл   t под курсором   l повторить");
         } else if self.prefix == " g" {
-            s.line(h - 1, BLUE, BG, " Space g   g Git   r репозитории   t подсветка   h история   c коммит   f fetch   p pull   P push   i init/origin");
+            s.line(h - 1, BLUE, BG, " Space g   g Git   d сравнить   x конфликты   r репозитории   m merge   M rebase   h история   1/2/3 решение   c коммит   f fetch   p pull   P push");
         } else if !self.prefix.is_empty() {
             s.line(h - 1, BLUE, BG, &self.prefix.replace(' ', " Space "))
         } else if !self.message.is_empty() {
@@ -1025,10 +1123,15 @@ impl App {
                 } else {
                     " "
                 }
+            } else if let Ask::GitTarget(_, names) = &p.ask
+                && i == p.index
+            {
+                s.line(s.h - 2, TEXT, BAR, &path_tail(&names[index], s.w));
+                "▸"
             } else if explorer && i == p.index {
                 s.line(s.h - 2, TEXT, BAR, &path_tail(label, s.w));
                 "▸"
-            } else if !explorer && index == self.view_index() {
+            } else if matches!(p.ask, Ask::Tabs { .. }) && index == self.view_index() {
                 "✓"
             } else {
                 " "
@@ -1335,8 +1438,8 @@ impl App {
                 }
             }
             Panel::Help => {
-                let lines = self.help.lines(w);
                 let count = n - 1;
+                let lines = self.help.lines(w, count, &mut self.panel_scroll);
                 let first = self.panel_scroll.min(lines.len().saturating_sub(count));
                 self.panel_scroll = first;
                 s.line(y, DIM, BAR, "");
@@ -1359,24 +1462,33 @@ impl App {
                         lines.len()
                     ),
                 );
+                if w >= 64 {
+                    s.text(w - 10, y, 10, CYAN, SELECT, " / Поиск");
+                    if let Some(search) = &self.help.search
+                        && !search.typing
+                    {
+                        let label = format!("{} · {}", search.counter(), search.query);
+                        s.text(46, y, w - 56, GOLD, BAR, &label);
+                    }
+                }
                 for (i, line) in lines.iter().skip(first).take(count).enumerate() {
                     let row = y + 1 + i;
-                    match line {
-                        help::Line::Heading(title) => {
-                            s.text(0, row, 2, BLUE, BAR, "▎");
-                            s.text(2, row, w - 2, BLUE, BAR, title);
-                        }
-                        help::Line::Entry(keys, text) => {
-                            s.text(2, row, help::DESCRIPTION - 3, CYAN, BG, keys);
-                            s.text(
-                                help::DESCRIPTION,
-                                row,
-                                w - help::DESCRIPTION,
-                                TEXT,
-                                BG,
-                                text,
-                            );
-                        }
+                    if let Some(key) = line.key {
+                        s.text(2, row, help::DESCRIPTION - 2, CYAN, BG, key);
+                        s.text(
+                            help::DESCRIPTION,
+                            row,
+                            w - help::DESCRIPTION,
+                            TEXT,
+                            BG,
+                            line.text,
+                        );
+                    } else {
+                        s.text(0, row, 2, BLUE, BAR, "▎");
+                        s.text(2, row, w - 2, BLUE, BAR, line.text);
+                    }
+                    if let Some((x, text)) = line.mark {
+                        s.text(x, row, columns(text), BG, GOLD, text);
                     }
                 }
             }
@@ -1430,6 +1542,7 @@ impl App {
                     }
                     for (i, row) in tree.rows.iter().enumerate().skip(tree.top).take(n) {
                         let color = match row.group {
+                            Group::Conflicts => RED,
                             Group::Staged => GREEN,
                             Group::Unstaged => GOLD,
                             Group::Untracked => CYAN,
@@ -1467,7 +1580,14 @@ impl App {
                         return;
                     }
                     if !self.git.branch.is_empty() {
-                        let label = if let Some(sync) = &self.git.sync {
+                        let label = if let Some(op) = self.git.progress {
+                            let skip = if op == git::operations::Operation::Merge {
+                                ""
+                            } else {
+                                "  S пропустить"
+                            };
+                            format!("{} · C продолжить  A отменить{skip}", op.name())
+                        } else if let Some(sync) = &self.git.sync {
                             let status = match sync.exit {
                                 None => "выполняется…".into(),
                                 Some(0) => "готово".into(),
@@ -1664,10 +1784,15 @@ impl App {
                 } else {
                     d.logs_focused = d.selected().is_some();
                 }
-            } else if self.panel == Some(Panel::Help) && y == bottom + 1 && x < 20 {
-                self.help_topic(x >= 10);
+            } else if self.panel == Some(Panel::Help) && y == bottom + 1 {
+                if x < 20 {
+                    self.help_topic(x >= 10);
+                } else if w >= 64 && x >= w - 10 {
+                    self.help.begin_search(self.panel_scroll);
+                }
             } else if self.panel == Some(Panel::Git)
                 && !self.git.branch.is_empty()
+                && self.git.progress.is_none()
                 && x >= self.dimension(Divider::Files)
                 && (y == bottom + 1 || y >= bottom + 2 + self.git.log.lines.len())
             {
@@ -1728,12 +1853,119 @@ impl App {
 }
 
 impl App {
+    fn draw_comparison(&self, s: &mut Screen, c: &git::compare::Comparison, height: usize) {
+        let w = s.w;
+        s.line(2, DIM, BAR, "");
+        s.text(0, 2, 9, BLUE, SELECT, " ← Назад");
+        let live = c.files.iter().filter(|f| f.conflict).count();
+        if c.reference.is_some() {
+            s.text(9, 2, 15, CYAN, BAR, " Tab Коммиты");
+            s.text(
+                24,
+                2,
+                13,
+                BLUE,
+                SELECT,
+                if c.work {
+                    " w На диске"
+                } else {
+                    " w HEAD"
+                },
+            );
+            let note = if live > 0 {
+                format!("Конфликты · {live}")
+            } else if let Some(n) = c.preview {
+                format!("Прогноз Merge · конфликтов {n}")
+            } else {
+                "Прогноз Merge недоступен".into()
+            };
+            s.text(
+                37,
+                2,
+                w - 37,
+                if live > 0 || c.preview.is_some_and(|n| n > 0) {
+                    RED
+                } else {
+                    TEXT
+                },
+                BAR,
+                &format!("  {note}    Файлов · {}", c.files.len()),
+            );
+        } else {
+            s.text(
+                9,
+                2,
+                w - 9,
+                RED,
+                BAR,
+                &format!("  Конфликты · {live}  {}", self.git.label()),
+            );
+        }
+        if c.files.is_empty() {
+            s.line(
+                3,
+                DIM,
+                BG,
+                if c.reference.is_none() {
+                    "  Нет конфликтов в индексе · Space g d проверить слияние веток"
+                } else if c.work {
+                    "  Нет отличий на диске"
+                } else {
+                    "  Ветки совпадают по содержимому · w учесть правки на диске"
+                },
+            );
+        }
+        let first = c.first(height);
+        for (i, file) in c.files.iter().enumerate().skip(first).take(height) {
+            let (label, color) = if file.conflict {
+                ("! Конфликт", RED)
+            } else if file.predicted {
+                ("! Прогноз", GOLD)
+            } else {
+                match file.status {
+                    'D' => ("D Удалён", RED),
+                    'A' => ("A Добавлен", GREEN),
+                    '?' => ("? Новый", CYAN),
+                    _ => ("M Изменён", TEXT),
+                }
+            };
+            let bg = if i == c.selected { SELECT } else { BG };
+            let y = 3 + i - first;
+            s.text(
+                0,
+                y,
+                15,
+                color,
+                bg,
+                &format!(" {} {label}", if i == c.selected { "▸" } else { " " }),
+            );
+            s.text(
+                15,
+                y,
+                w - 15,
+                TEXT,
+                bg,
+                &path_tail(&file.path.to_string_lossy(), w - 15),
+            );
+        }
+    }
+
     fn draw_review(&self, s: &mut Screen, bottom: usize) {
         let w = s.w;
         let height = bottom.saturating_sub(3);
-        if self.view == View::History
-            && let Some(h) = &self.git.history
-        {
+        let history = if self.view == View::Compare {
+            let Some(c) = &self.git.compare else { return };
+            if c.log.is_none() {
+                self.draw_comparison(s, c, height);
+                return;
+            }
+            c.log.as_ref()
+        } else if self.view == View::History {
+            self.git.history.as_ref()
+        } else {
+            None
+        };
+        if let Some(h) = history {
             s.line(2, DIM, BAR, "");
             s.text(0, 2, 9, BLUE, SELECT, " ← Назад");
             if let Some(files) = &h.files {
@@ -1803,7 +2035,14 @@ impl App {
             }
         } else if let Some(d) = &self.git.diff {
             s.line(2, TEXT, BAR, "");
-            if d.writable {
+            if d.source.version == Version::Conflict {
+                s.text(0, 2, 12, BG, CYAN, " ↵ Решить");
+                s.text(12, 2, 6, TEXT, SELECT, " O всё");
+                s.text(18, 2, 6, TEXT, SELECT, " T всё");
+            } else if matches!(d.source.version, Version::Branch { .. }) {
+                s.text(0, 2, 12, CYAN, SELECT, " m Merge");
+                s.text(12, 2, 12, DIM, BAR, " Просмотр");
+            } else if d.writable {
                 s.text(
                     0,
                     2,
@@ -1845,6 +2084,15 @@ impl App {
                 Version::Work => ("Индекс", "Рабочая копия"),
                 Version::Index => ("HEAD", "Индекс"),
                 Version::Commit(_) => ("До коммита", "После коммита"),
+                Version::Conflict => ("O · ours / верх", "T · theirs / низ"),
+                Version::Branch { reference, work } => (
+                    git::operations::short_ref(reference),
+                    if *work {
+                        "На диске"
+                    } else {
+                        self.git.branch.as_str()
+                    },
+                ),
             };
             for (i, row) in d.rows.iter().enumerate().skip(d.top).take(height) {
                 let y = 3 + i - d.top;
