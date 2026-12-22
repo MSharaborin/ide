@@ -1,3 +1,4 @@
+use super::selection::Selection;
 use std::collections::VecDeque;
 use unicode_width::UnicodeWidthChar;
 
@@ -48,7 +49,8 @@ pub struct Grid {
     pub bracketed: bool,
     pub application: bool,
     pub offset: usize,
-    lines: VecDeque<Row>,
+    pub selection: Option<Selection>,
+    pub(super) lines: VecDeque<Row>,
     limit: usize,
     saved: (usize, usize),
     fg: u8,
@@ -56,6 +58,7 @@ pub struct Grid {
     inverse: bool,
     bold: bool,
     wrap: bool,
+    pub allow_wrap: bool,
     state: State,
     seq: Vec<u8>,
     utf8: Vec<u8>,
@@ -72,6 +75,7 @@ impl Grid {
             bracketed: false,
             application: false,
             offset: 0,
+            selection: None,
             lines: (0..h).map(|_| Row::new(w)).collect(),
             limit,
             saved: (0, 0),
@@ -80,6 +84,7 @@ impl Grid {
             inverse: false,
             bold: false,
             wrap: true,
+            allow_wrap: true,
             state: State::Text,
             seq: Vec::new(),
             utf8: Vec::new(),
@@ -92,8 +97,11 @@ impl Grid {
         let at = self.top() + self.y;
         &mut self.lines[at]
     }
+    pub fn first_visible(&self) -> usize {
+        self.top() - self.offset
+    }
     pub fn visible(&self, y: usize) -> &Row {
-        &self.lines[self.top() - self.offset + y]
+        &self.lines[self.first_visible() + y]
     }
     pub fn scroll(&mut self, delta: isize) {
         self.offset = self.offset.saturating_add_signed(delta).min(self.top());
@@ -101,12 +109,24 @@ impl Grid {
     fn trim(&mut self) {
         // Cap history in cells as well as rows for very wide windows.
         let max = self.limit.min(1_000_000 / self.w);
-        while self.top() > max {
-            self.lines.pop_front();
+        self.discard_history(self.top().saturating_sub(max));
+    }
+    fn discard_history(&mut self, rows: usize) {
+        if rows > 0 {
+            self.lines.drain(..rows);
+            if let Some(sel) = &mut self.selection {
+                if sel.start.0 < rows || sel.end.0 < rows {
+                    self.selection = None;
+                } else {
+                    sel.start.0 -= rows;
+                    sel.end.0 -= rows;
+                }
+            }
         }
         self.offset = self.offset.min(self.top());
     }
     pub fn resize(&mut self, w: usize, h: usize) {
+        self.selection = None;
         self.offset = 0;
         if w != self.w {
             // Trim before growing rows to avoid a temporary history many
@@ -144,7 +164,7 @@ impl Grid {
             self.y += 1;
         } else {
             self.lines.push_back(Row::new(self.w));
-            if self.offset > 0 {
+            if self.offset > 0 || self.selection.is_some() {
                 self.offset += 1;
             }
             self.trim();
@@ -159,6 +179,11 @@ impl Grid {
             return;
         }
         if self.x + width > self.w {
+            if !self.allow_wrap {
+                // Ignore overflow until the program moves the cursor.
+                self.x = self.w;
+                return;
+            }
             if self.wrap {
                 self.current().wrapped = true;
                 self.down();
@@ -292,8 +317,7 @@ impl Grid {
             b'K' => self.erase(p[0]),
             b'J' => {
                 if p[0] == 3 {
-                    self.lines.drain(..top);
-                    self.offset = 0;
+                    self.discard_history(top);
                     return;
                 }
                 let rows = match p[0] {
@@ -358,7 +382,12 @@ impl Grid {
                             b'8' => self.restore(),
                             b'D' => self.down(),
                             b'M' => self.y = self.y.saturating_sub(1),
-                            b'c' => *self = Self::new(self.w, self.h, self.limit),
+                            b'c' => {
+                                *self = Self {
+                                    allow_wrap: self.allow_wrap,
+                                    ..Self::new(self.w, self.h, self.limit)
+                                }
+                            }
                             _ => (),
                         }
                         Text

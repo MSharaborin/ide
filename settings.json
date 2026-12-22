@@ -38,6 +38,14 @@
     "terminal_height": 15,
     "sidebar_width": null
   },
+  "line_wrap": {
+    "output": true,
+    "debug": true,
+    "terminal": true,
+    "docker": true,
+    "markdown": true,
+    "txt": true
+  },
   "lsp": {
     "completion": true,
     "diagnostics": true,

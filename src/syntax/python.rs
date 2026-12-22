@@ -14,13 +14,24 @@ enum Frame {
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Python {
     stack: Vec<Frame>,
+    // Outside literals, open delimiters allow implicit line continuation.
+    brackets: usize,
+}
+
+pub enum Cursor<'a> {
+    Code,
+    Comment,
+    String(&'a str),
+    Field,
+    Other,
 }
 
 fn opening(s: &str) -> Option<(usize, &'static str, bool)> {
     let (prefix, formatted) = match s.as_bytes() {
         [b'f' | b'F', b'r' | b'R', ..] | [b'r' | b'R', b'f' | b'F', ..] => (2, true),
+        [b'b' | b'B', b'r' | b'R', ..] | [b'r' | b'R', b'b' | b'B', ..] => (2, false),
         [b'f' | b'F', ..] => (1, true),
-        [b'r' | b'R', ..] => (1, false),
+        [b'r' | b'R' | b'b' | b'B' | b'u' | b'U', ..] => (1, false),
         [b'"' | b'\'', ..] => (0, false),
         _ => return None,
     };
@@ -37,9 +48,28 @@ fn opening(s: &str) -> Option<(usize, &'static str, bool)> {
 
 impl Python {
     // The return value also describes the cursor after a partially typed line.
-    pub fn spans<'a>(&mut self, mut s: &'a str, mut emit: impl FnMut(&'a str, u8)) -> bool {
+    pub fn spans<'a>(&mut self, line: &'a str, emit: impl FnMut(&'a str, u8)) -> bool {
+        let context = self.scan(line, emit);
+        // An unfinished short string must not color the rest of the file.
+        if !line.ends_with('\\')
+            && let Some(i) = self
+                .stack
+                .iter()
+                .position(|f| matches!(f, Frame::Literal { quote, .. } if quote.len() == 1))
+        {
+            self.stack.truncate(i);
+        }
+        matches!(context, Cursor::Code | Cursor::Field)
+    }
+
+    pub fn cursor<'a>(&mut self, before: &'a str) -> (Cursor<'a>, usize, usize) {
+        let previous = self.brackets;
+        (self.scan(before, |_, _| {}), previous, self.brackets)
+    }
+
+    fn scan<'a>(&mut self, mut s: &'a str, mut emit: impl FnMut(&'a str, u8)) -> Cursor<'a> {
         use Frame::*;
-        let line = s;
+        let mut opener = "";
         while !s.is_empty() {
             let (len, color) = match self.stack.last().copied() {
                 Some(Literal { quote, formatted }) => self.literal(s, 0, quote, formatted),
@@ -56,7 +86,7 @@ impl Python {
                 },
                 _ if s.starts_with('#') => {
                     emit(s, DIM);
-                    return false;
+                    return Cursor::Comment;
                 }
                 Some(Expression(0)) if s.starts_with('}') => {
                     self.stack.pop();
@@ -70,15 +100,20 @@ impl Python {
                 }
                 _ => {
                     if let Some((start, quote, formatted)) = opening(s) {
+                        if self.stack.is_empty() {
+                            opener = &s[..start];
+                        }
                         self.stack.push(Literal { quote, formatted });
                         self.literal(s, start, quote, formatted)
                     } else {
-                        if let Some(Expression(depth)) = self.stack.last_mut() {
-                            match s.as_bytes()[0] {
-                                b'(' | b'[' | b'{' => *depth += 1,
-                                b')' | b']' | b'}' => *depth = depth.saturating_sub(1),
-                                _ => (),
-                            }
+                        let depth = match self.stack.last_mut() {
+                            Some(Expression(depth)) => depth,
+                            _ => &mut self.brackets,
+                        };
+                        match s.as_bytes()[0] {
+                            b'(' | b'[' | b'{' => *depth += 1,
+                            b')' | b']' | b'}' => *depth = depth.saturating_sub(1),
+                            _ => (),
                         }
                         code_token("Python", s)
                     }
@@ -87,17 +122,14 @@ impl Python {
             emit(&s[..len], color);
             s = &s[len..];
         }
-        let code = matches!(self.stack.last(), None | Some(Expression(_)));
-        // An unfinished short string must not color the rest of the file.
-        if !line.ends_with('\\')
-            && let Some(i) = self
-                .stack
-                .iter()
-                .position(|f| matches!(f, Literal { quote, .. } if quote.len() == 1))
-        {
-            self.stack.truncate(i);
+        match self.stack.as_slice() {
+            [] => Cursor::Code,
+            [Literal { quote, .. }] if quote.len() == 1 && !opener.is_empty() => {
+                Cursor::String(opener)
+            }
+            [.., Expression(_)] => Cursor::Field,
+            _ => Cursor::Other,
         }
-        code
     }
 
     fn literal(&mut self, s: &str, mut i: usize, quote: &str, formatted: bool) -> (usize, u8) {

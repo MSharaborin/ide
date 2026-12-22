@@ -114,6 +114,7 @@ impl Settings {
         }
         for key in [
             "docker",
+            "line_wrap",
             "git_colors",
             "scrollbar",
             "fonts/docker",
@@ -143,6 +144,12 @@ impl Settings {
             }
         }
         for key in [
+            "line_wrap/output",
+            "line_wrap/debug",
+            "line_wrap/terminal",
+            "line_wrap/docker",
+            "line_wrap/markdown",
+            "line_wrap/txt",
             "scrollbar/enabled",
             "scrollbar/show_changes",
             "scrollbar/show_errors",
@@ -416,6 +423,20 @@ impl Settings {
         self.0["docker"]["enabled"] != false
     }
 
+    pub fn line_wrap(&self, key: &str) -> bool {
+        self.0["line_wrap"][key] != false
+    }
+
+    pub fn wrap_file(&self, path: &Path) -> bool {
+        let ext = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
+        if ext.eq_ignore_ascii_case("txt") {
+            self.line_wrap("txt")
+        } else {
+            (ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown"))
+                && self.line_wrap("markdown")
+        }
+    }
+
     pub fn git_color(&self, group: git::Group) -> Color {
         let key = match group {
             git::Group::Untracked | git::Group::Conflicts => "untracked",
@@ -476,6 +497,7 @@ impl App {
             next["surround_selection"] = json!(latest.0["surround_selection"] != false);
             for key in [
                 "lsp",
+                "line_wrap",
                 "ruff",
                 "tools",
                 "git_colors",
@@ -647,6 +669,26 @@ impl App {
 mod tests {
     use super::*;
     use Color::{Indexed, Rgb};
+
+    #[test]
+    fn line_wrap_is_independent_and_defaults_on_for_older_configs() {
+        let old = Settings::parse("{}").unwrap();
+        let custom = Settings::parse(r#"{"line_wrap":{"markdown":false,"debug":false}}"#).unwrap();
+        for key in ["output", "debug", "terminal", "docker", "markdown", "txt"] {
+            assert!(old.line_wrap(key));
+            assert_eq!(custom.line_wrap(key), !matches!(key, "markdown" | "debug"));
+        }
+        for name in ["notes.md", "doc.Markdown"] {
+            assert!(old.wrap_file(Path::new(name)));
+            assert!(!custom.wrap_file(Path::new(name)));
+        }
+        assert!(custom.wrap_file(Path::new("log.TXT")));
+        for name in ["main.py", "lib.rs", "settings.json", "README"] {
+            assert!(!old.wrap_file(Path::new(name)));
+        }
+        assert!(Settings::parse(r#"{"line_wrap":false}"#).is_err());
+        assert!(Settings::parse(r#"{"line_wrap":{"output":"on"}}"#).is_err());
+    }
 
     #[test]
     fn scrollbar_defaults_overrides_and_disabled_state() {

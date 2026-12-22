@@ -354,22 +354,29 @@ impl App {
             let conflicts = self.git.conflicted(&b.path);
             let gutter = gutter_width(b.lines.len());
             let code = side + gutter;
+            b.sync_wrap(&self.settings, w - code);
+            let wrap = b.wrap.width > 0;
             if !reading_help {
                 b.follow(height, w - code);
             }
             // After a resize or a centered jump, keep short files aligned with the track.
-            if b.lines.len() <= height {
-                b.top = 0;
+            if b.screen_len() <= height {
+                b.set_screen_top(0);
             }
+            let top = b.screen_top();
             // The first cell beyond the limit is measured from the start of the code.
             let limit = self.settings.max_line_length();
-            let ruler =
-                (limit > 0 && (b.left..b.left + w - code).contains(&limit)).then_some(limit);
+            let ruler = (!wrap && limit > 0 && (b.left..b.left + w - code).contains(&limit))
+                .then_some(limit);
             let mut syntax = b.syntax_at_top();
             let analysis = (!self.insert && self.settings.0["highlight_unused"] != false)
                 .then(|| b.analysis());
-            for (row, line) in b.lines.iter().enumerate().skip(b.top).take(height) {
-                let y = 2 + row - b.top;
+            for visual in top..(top + height).min(b.screen_len()) {
+                let part = b.wrap.part(visual);
+                let row = part.row;
+                let original = &b.lines[row];
+                let line = part.text(original);
+                let y = 2 + visual - top;
                 let issues = b.row_diagnostics(row);
                 let error = issues.iter().any(|d| d.error);
                 if row == b.y && !issues.is_empty() {
@@ -405,7 +412,9 @@ impl App {
                     && b.selected_rows().contains(&row)
                 {
                     24
-                } else if conflicts && let Some(marker) = git::conflicts::marker(line.as_bytes()) {
+                } else if conflicts
+                    && let Some(marker) = git::conflicts::marker(original.as_bytes())
+                {
                     match marker {
                         b'<' => 24,
                         b'>' => 22,
@@ -419,51 +428,55 @@ impl App {
                     BG
                 };
                 let bp = b.points.contains(&row);
-                s.text(
-                    side,
-                    y,
-                    gutter,
-                    if bp || error {
-                        RED
-                    } else if stopped || !issues.is_empty() || warnings.is_some() {
-                        GOLD
-                    } else if row == b.y {
-                        TEXT
-                    } else {
-                        DIM
-                    },
-                    bg,
-                    &format!(
-                        "{}{:>digits$}  ",
-                        if stopped && self.debug.in_history() {
-                            "◀"
-                        } else if stopped {
-                            "▶"
-                        } else if bp {
-                            "●"
-                        } else if !issues.is_empty() || warnings.is_some() {
-                            "!"
+                if part.byte > 0 {
+                    s.text(side, y, gutter, DIM, bg, "↪");
+                } else {
+                    s.text(
+                        side,
+                        y,
+                        gutter,
+                        if bp || error {
+                            RED
+                        } else if stopped || !issues.is_empty() || warnings.is_some() {
+                            GOLD
+                        } else if row == b.y {
+                            TEXT
                         } else {
-                            " "
+                            DIM
                         },
-                        row + 1,
-                        digits = gutter - 3
-                    ),
-                );
+                        bg,
+                        &format!(
+                            "{}{:>digits$}  ",
+                            if stopped && self.debug.in_history() {
+                                "◀"
+                            } else if stopped {
+                                "▶"
+                            } else if bp {
+                                "●"
+                            } else if !issues.is_empty() || warnings.is_some() {
+                                "!"
+                            } else {
+                                " "
+                            },
+                            row + 1,
+                            digits = gutter - 3
+                        ),
+                    );
+                }
                 if bg != BG {
                     s.text(code, y, w - code, TEXT, bg, "")
                 }
                 let mut col = 0;
-                let mut pos = 0;
-                let mut character = 0;
+                let mut pos = part.byte;
+                let mut character = part.character;
                 let mut guide = ruler;
-                let mut matches = b.query.iter().flat_map(|query| query.find_iter(line));
+                let mut matches = b.query.iter().flat_map(|query| query.find_iter(original));
                 let mut selected = matches.next();
                 s.at(code, y, TEXT, bg);
-                let draw_token = |token: &str, color| {
+                let mut draw_token = |token: &str, color| {
                     let mut style = None;
                     for c in token.chars() {
-                        if col >= b.left + w - code {
+                        if !wrap && col >= b.left + w - code {
                             break;
                         }
                         let size = width(c);
@@ -508,19 +521,25 @@ impl App {
                         pos += c.len_utf8()
                     }
                 };
-                syntax.spans(line, draw_token);
+                if wrap {
+                    // Plain text and Markdown use one color for the entire logical line.
+                    syntax.spans(original, |_, color| draw_token(line, color));
+                } else {
+                    syntax.spans(line, draw_token);
+                }
                 if let Some(n) = guide {
                     s.text(code + n - b.left, y, 1, RULER, bg, "│");
                 }
                 if col >= b.left
                     && col < b.left + w - code
+                    && pos == original.len()
                     && selection.is_some_and(|r| r.contains(&character))
                 {
                     s.text(code + col - b.left, y, 1, TEXT, 24, " ");
                 }
             }
             if let Some(n) = ruler {
-                for y in 2 + b.lines.len().saturating_sub(b.top)..bottom {
+                for y in 2 + b.screen_len().saturating_sub(top)..bottom {
                     s.text(code + n - b.left, y, 1, RULER, BG, "│");
                 }
             }
@@ -528,7 +547,8 @@ impl App {
                 style.draw(&mut s, b, code - 2, height);
             }
             if self.focus == Focus::Editor {
-                let (x, y) = (code + b.col() - b.left, 2 + b.y - b.top);
+                let (visual, col) = b.screen_cursor();
+                let (x, y) = ((code + col - b.left).min(w - 1), 2 + visual - top);
                 s.cursor = Some((x, y));
                 if self.insert
                     && let Some(menu) = &mut self.completion
@@ -1503,16 +1523,27 @@ impl App {
                 };
                 s.text(1, y, mid - 2, GOLD, BG, label);
                 s.text(mid, y, w - mid, CYAN, BG, "STACK");
-                self.panel_scroll = self.panel_scroll.min(
-                    pause
-                        .vars
-                        .len()
-                        .max(pause.stack.len())
-                        .saturating_sub(n - 1),
+                let wrap = self.settings.line_wrap("debug");
+                let columns = [(1, mid - 2, &pause.vars), (mid, w - mid, &pause.stack)].map(
+                    |(x, width, lines)| {
+                        let mut layout = crate::wrap::Layout::default();
+                        layout.sync(if wrap { width } else { 0 }, lines.iter());
+                        (x, width, lines, layout)
+                    },
                 );
-                for (x, width, lines) in [(1, mid - 2, &pause.vars), (mid, w - mid, &pause.stack)] {
-                    for (i, line) in lines.iter().skip(self.panel_scroll).take(n - 1).enumerate() {
-                        s.text(x, y + 1 + i, width, TEXT, BG, line)
+                let len = columns
+                    .iter()
+                    .map(|(_, _, lines, layout)| layout.len(lines.len()))
+                    .max()
+                    .unwrap_or(0);
+                self.panel_scroll = self.panel_scroll.min(len.saturating_sub(n - 1));
+                for (x, width, lines, layout) in columns {
+                    for (i, row) in (self.panel_scroll..layout.len(lines.len()))
+                        .take(n - 1)
+                        .enumerate()
+                    {
+                        let part = layout.part(row);
+                        s.text(x, y + 1 + i, width, TEXT, BG, part.text(&lines[part.row]))
                     }
                 }
             }
@@ -1615,44 +1646,72 @@ impl App {
                 } else {
                     &mut self.log
                 };
-                log.scroll = log.scroll.min(log.lines.len().saturating_sub(n));
+                let wrap = match p {
+                    Panel::Output => self.settings.line_wrap("output"),
+                    Panel::Debug => self.settings.line_wrap("debug"),
+                    Panel::Docker => self.settings.line_wrap("docker"),
+                    _ => false,
+                };
+                let width = w - left - 1;
+                log.sync_wrap(if wrap { width } else { 0 });
+                log.scroll = log.scroll.min(log.screen_len().saturating_sub(n));
                 if focused && log.drag.is_none() {
-                    log.reveal_output(n, w - left - 1);
+                    log.reveal_output(n, width);
                 }
                 let (row, col) = log.output_point();
-                let offset = if matches!(p, Panel::Output | Panel::Docker) {
+                let offset = if log.drag.is_some() || matches!(p, Panel::Output | Panel::Docker) {
                     log.output.left
                 } else {
                     0
                 };
                 let start = log.first_visible(n);
-                for (i, line) in log.lines.iter().skip(start).take(n).enumerate() {
-                    let line = log_selection::plain(line);
-                    let active = focused && start + i == row;
+                let cursor = log.wrap.visual(row, col);
+                let mut previous = None;
+                let mut line = std::borrow::Cow::Borrowed("");
+                let mut highlight = None;
+                for (i, visual) in (start..log.screen_len()).take(n).enumerate() {
+                    let part = log.wrap.part(visual);
+                    // Strip ANSI and compute the selection once per log entry.
+                    if previous != Some(part.row) {
+                        previous = Some(part.row);
+                        line = log_selection::plain(&log.lines[part.row]);
+                        highlight = if let Some(drag) = &log.drag {
+                            drag.range(part.row, &line).map(|range| (range, false))
+                        } else if focused {
+                            log.output.highlight(part.row, &line)
+                        } else {
+                            None
+                        };
+                    }
+                    let active = focused && visual == cursor;
                     let color = match line.chars().next() {
                         Some('+') => GREEN,
                         Some('-') => RED,
                         Some('@' | '$') => CYAN,
                         _ => TEXT,
                     };
-                    let (byte, shift) = log_selection::character(&line, offset);
+                    let (byte, shift) = if wrap {
+                        (part.byte, part.col)
+                    } else {
+                        log_selection::character(&line, offset)
+                    };
+                    let end = if wrap {
+                        byte + part.text(&line).len()
+                    } else {
+                        line.len()
+                    };
                     let bg = if active { SELECT } else { BG };
-                    s.text(left + 1, y + i, w - left - 1, color, bg, &line[byte..]);
+                    s.text(left + 1, y + i, width, color, bg, &line[byte..end]);
                     if active {
                         s.text(left, y + i, 1, CYAN, bg, "▸");
-                        s.cursor = Some((left + 1 + col.saturating_sub(shift), y + i));
+                        s.cursor = Some(((left + 1 + col.saturating_sub(shift)).min(w - 1), y + i));
                     }
-                    let highlight = if let Some(drag) = &log.drag {
-                        drag.range(start + i, &line).map(|range| (range, false))
-                    } else if focused {
-                        log.output.highlight(start + i, &line)
-                    } else {
-                        None
-                    };
-                    if let Some((mut range, hit)) = highlight
+                    if let Some((mut range, hit)) = highlight.clone()
                         && range.end > byte
+                        && range.start < end
                     {
                         range.start = range.start.max(byte);
+                        range.end = range.end.min(end);
                         let x = left + 1 + columns(&line[byte..range.start]);
                         let selected = &line[range];
                         let (fg, bg) = if hit { (BG, GOLD) } else { (TEXT, 24) };
@@ -1710,7 +1769,7 @@ impl App {
                     .saturating_add_signed(delta)
                     .min(self.tree.rows.len().saturating_sub(1))
             } else if let Some(b) = self.tabs.get_mut(self.tab) {
-                b.shift(delta)
+                b.move_screen(delta)
             }
             return Ok(());
         }
@@ -1836,9 +1895,10 @@ impl App {
             self.seek_scrollbar(y);
         } else if let Some(b) = self.tabs.get_mut(self.tab) {
             self.focus = Focus::Editor;
-            let row = b.top + y - 2;
+            let part = b.wrap.part(b.screen_top() + y - 2);
+            let row = part.row;
             if row < b.lines.len() {
-                b.click(row, b.left + x.saturating_sub(code));
+                b.click(row, b.left + part.column(x.saturating_sub(code)));
                 if definition {
                     self.go_definition()?
                 } else if x < code {
@@ -2149,6 +2209,59 @@ impl App {
                     }
                 }
                 s.text(mid - 1, y, 1, if active { BLUE } else { DIM }, BAR, "│");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn panel_wrap_respects_debug_output_and_docker_widths_and_switches() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::new(dir.path().into()).unwrap();
+        app.size = (100, 30);
+        let mut screen = Screen {
+            data: String::new(),
+            #[cfg(target_os = "macos")]
+            fonts: None,
+            w: app.size.0,
+            h: app.size.1,
+            cursor: None,
+        };
+        app.log.push(&format!("{}TAIL", "X".repeat(99)));
+        for (panel, key) in [
+            (Panel::Output, "output"),
+            (Panel::Debug, "debug"),
+            (Panel::Docker, "docker"),
+        ] {
+            app.panel(panel, false);
+            let left = if panel == Panel::Docker {
+                let left = app.dimension(Divider::Containers) + 1;
+                app.docker
+                    .log
+                    .push(&format!("{}TAIL", "X".repeat(screen.w - left)));
+                left
+            } else {
+                1
+            };
+            for enabled in [false, true] {
+                app.settings.0["line_wrap"][key] = enabled.into();
+                screen.data.clear();
+                let top = app.layout().1;
+                app.draw_panel(&mut screen, panel, top);
+                assert_eq!(screen.data.contains("TAIL"), enabled, "{key}");
+                if enabled {
+                    let y = top + 1 + usize::from(panel == Panel::Docker);
+                    app.handle(Key::Mouse(screen.w - 2, y, 0)).unwrap();
+                    app.handle(Key::Release(left + 3, y + 1)).unwrap();
+                    assert!(
+                        matches!(&app.register, Some(editor::Register::Text(t)) if t == "XXTAIL"),
+                        "{key}"
+                    );
+                }
             }
         }
     }

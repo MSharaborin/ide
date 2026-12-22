@@ -27,14 +27,14 @@ fn scale(pos: usize, from: usize, to: usize) -> usize {
 
 impl Style {
     fn marks(&self, b: &Buffer, height: usize) -> Vec<Option<Mark>> {
-        let len = b.lines.len();
+        let len = b.screen_len();
         // Compress long files, but never stretch short files into the space below EOF.
         let height = height.min(len);
         let mut slots = vec![None; height];
         // A click lands on the same error or edit that supplied the color.
         if let Some(color) = self.errors {
             for d in b.diagnostics.iter().filter(|d| d.error) {
-                slots[scale(d.row, len, height)].get_or_insert(Mark {
+                slots[scale(b.wrap.visual(d.row, 0), len, height)].get_or_insert(Mark {
                     row: d.row,
                     col: d.col,
                     color,
@@ -43,8 +43,8 @@ impl Style {
         }
         if let Some(color) = self.changes {
             for &row in &b.changed_rows {
-                slots[scale(row, len, height)].get_or_insert(Mark {
-                    row: row.min(len - 1),
+                slots[scale(b.wrap.visual(row, 0), len, height)].get_or_insert(Mark {
+                    row: row.min(b.lines.len() - 1),
                     col: 0,
                     color,
                 });
@@ -55,7 +55,7 @@ impl Style {
 
     pub fn draw(&self, s: &mut Screen, b: &Buffer, x: usize, height: usize) {
         let marks = self.marks(b, height);
-        let cursor = scale(b.y, b.lines.len(), marks.len());
+        let cursor = scale(b.screen_row(), b.screen_len(), marks.len());
         for i in 0..height {
             let mark = marks.get(i).copied().flatten();
             let (glyph, fg, bg) = match (i == cursor, mark) {
@@ -85,7 +85,10 @@ impl App {
         let marks = style.marks(b, height);
         let slot = y.saturating_sub(2).min(marks.len() - 1);
         let (row, col) = marks[slot].map_or_else(
-            || (scale(slot, marks.len(), b.lines.len()), 0),
+            || {
+                let part = b.wrap.part(scale(slot, marks.len(), b.screen_len()));
+                (part.row, part.character)
+            },
             |m| (m.row, m.col),
         );
         b.anchor = None;

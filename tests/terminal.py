@@ -99,12 +99,15 @@ class Session:
 def test(root, what):
     settings = root.parent / '.config/ide/settings.json'
     # Measure the standalone editor and exercise the built-in analysis in isolation.
-    if what in ('memory', 'shell', 'ruler', 'scrollbar', 'code-tools', 'shared-copy', 'external-edit', 'test-python', 'test-rust'):
+    if what in ('memory', 'shell', 'enter', 'wrap', 'drag-scroll', 'ruler', 'scrollbar', 'code-tools', 'shared-copy', 'external-edit', 'test-python', 'test-rust'):
         settings.parent.mkdir(parents=True)
         settings.write_text(json.dumps({'lsp': {'enabled': False}, 'ruff': {'on_save': False}}))
     if what == 'settings':
         settings.parent.mkdir(parents=True)
         settings.with_name('config.toml').write_text('tab_size = 2\n')
+    if what == 'docker-syntax':
+        settings.parent.mkdir(parents=True)
+        settings.write_text(json.dumps({'docker': {'enabled': False}, 'lsp': {'enabled': False}}))
     if what == 'docker':
         settings.parent.mkdir(parents=True)
         config = {'docker': {'socket': str(root.parent/'absent.sock')}, 'lsp': {'enabled': False}}
@@ -294,7 +297,7 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
         (root/'demo.py').write_text('for i in range(25): print(f"row-{i:02}")\n'
                                     'raise RuntimeError("ошибка界")\n')
         (root/'src/main.rs').write_text('fn main() { let n: u16 = "wrong"; }\n')
-    if what == 'shell':
+    if what in ('shell', 'wrap', 'drag-scroll'):
         extra_env.update(HOME=str(root.parent), ZDOTDIR=str(root.parent), HISTFILE='/dev/null')
         (root.parent/'.zshrc').write_text("PROMPT='myshell> '\nRPROMPT=''\n")
         (root/'.ide').mkdir()
@@ -535,6 +538,125 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
             s.wait('fn updated()')
             s.send('L')
             s.wait('updated_in_background = True')
+        elif what == 'wrap':
+            txt = root/'long.txt'
+            body = 'я'*85 + 'TAIL-ONE\nlast\n'
+            txt.write_text(body)
+            (root/'long.md').write_text('# ' + 'x'*83 + 'TAIL-MARKDOWN\n')
+            (root/'demo.py').write_text('print("A"*123 + "TAIL-" + "OUTPUT")\n')
+            s.send(' fflong.txt\r')
+            s.wait('TAIL-ONE')
+            s.send('j')
+            s.wait('1:86')
+            s.send('k')
+            s.wait('1:1')
+            s.send(drag(40, 3, 43, 4))
+            s.wait('Скопировано в буфер обмена')
+            assert clipboard.read_text() == 'я'*85 + 'TAIL', clipboard.read_text()
+            s.send('\x1b')
+            s.send('i!\x1b')
+            s.send('\x13')
+            s.wait('Сохранено')
+            assert txt.read_text() == body.replace('TAIL', 'TAI!L'), txt.read_text()
+            s.send('u0\x13')
+            assert txt.read_text() == body
+            termios.tcsetwinsize(s.slave, (36, 140))
+            s.wait('я'*85 + 'TAIL-ONE')
+            termios.tcsetwinsize(s.slave, (36, 124))
+            s.wait('↪')
+            s.send(':settings\r')
+            options = json.loads(settings.read_text())['line_wrap']
+            assert options == dict.fromkeys(('output','debug','terminal','docker','markdown','txt'), True)
+            s.send(':s/"txt": true/"txt": false/f\r\x13')
+            s.wait('Сохранено')
+            s.send(' q')
+            s.wait('я'*85)
+            assert 'TAIL-ONE' not in s.read(.02)
+            s.send(' fflong.md\r')
+            s.wait('TAIL-MARKDOWN')
+            s.send(' ffdemo.py\r rr')
+            s.wait('exit code 0')
+            s.wait('TAIL-OUTPUT')
+            s.send(' ro')
+            s.send('/AATAIL\rvllllly')
+            assert clipboard.read_text() == 'AATAIL'
+            s.send('y')
+            assert clipboard.read_text() == 'A'*123 + 'TAIL-OUTPUT'
+            s.send(' ro')
+            config = json.loads(settings.read_text())
+            config['line_wrap'].update(output=False, terminal=False, markdown=False)
+            settings.write_text(json.dumps(config))
+            s.send(':reload\r')
+            s.wait('Настройки загружены')
+            s.send('H')
+            s.wait('x'*83)
+            assert 'TAIL-MARKDOWN' not in s.read(.02)
+            s.send('L')
+            s.send(' rr')
+            s.wait('exit code 0')
+            assert 'A'*123 in s.read(.02)
+            assert 'TAIL-OUTPUT' not in s.read(.02)
+            s.send(' t')
+            s.wait('myshell>')
+            (root/'wide').write_text('B'*124 + 'SHELL-TAIL\n')
+            s.send('cat wide\r')
+            s.wait('B'*124)
+            assert 'SHELL-TAIL' not in s.read(.02)
+            config['line_wrap']['terminal'] = True
+            settings.write_text(json.dumps(config))
+            s.send('\x14:reload\r')
+            s.wait('Настройки загружены')
+            s.send(' t')
+            s.send('cat wide\r')
+            s.wait('SHELL-TAIL')
+            s.send('\x14:term-close\ry')
+            s.wait('Терминал остановлен')
+        elif what == 'drag-scroll':
+            def release(x, y, expected):
+                s.screen = b''
+                s.send(f'\x1b[<0;{x};{y}m')
+                s.wait('Скопировано в буфер обмена')
+                actual = clipboard.read_text()
+                assert actual == expected, (actual, expected)
+
+            body = '\n'.join([f'# item{i:02}' for i in range(50)] +
+                             ['for i in range(50): print(f"log-{i:02}")'])
+            (root/'demo.py').write_text(body)
+            s.send(' ffdemo.py\r')
+            s.wait('# item00')
+            # A single drag event must keep extending the selection while held.
+            s.send('\x1b[<0;40;3M\x1b[<32;96;34M')
+            s.wait('# item49')
+            s.wait(f'51:{len(body.splitlines()[-1])+1}')
+            release(96, 34, body)
+            s.send('\x1b')
+            s.send('\x1b[<0;96;34M\x1b[<32;40;1M')
+            s.wait('# item00')
+            release(40, 1, body)
+            s.send('\x1b')
+            s.send('\x1b[<0;40;3M\x1b[<65;47;6M')
+            release(47, 6, '\n'.join(body.splitlines()[:7]))
+
+            s.send('\x1bgg rr')
+            s.wait('exit code 0')
+            s.send(' ro')
+            s.wait('log-49')
+            s.send('\x1b[<0;7;33M\x1b[<32;2;1M')
+            s.wait('Run /')
+            s.send('\x1b[<32;2;25M')
+            release(2, 25, '\n'.join(f'log-{i:02}' for i in range(50)))
+
+            s.send(' t')
+            s.wait('myshell>')
+            s.send("printf '\\033[2J\\033[3J\\033[H'; printf 'term-%02d\\n' {1..35}\r")
+            s.wait('term-35')
+            s.send('\x1b[<0;7;33M\x1b[<32;1;21M')
+            s.wait('term-01')
+            release(1, 21, '\n'.join(f'term-{i:02}' for i in range(1, 36)))
+            s.send('\x1b[<0;1;21M\x1b[<65;7;24M')
+            release(7, 24, '\n'.join(f'term-{i:02}' for i in range(1, 8)))
+            s.send('\x14:term-close\ry')
+            s.wait('Терминал остановлен')
         elif what == 'shared-copy':
             other = root.parent/'second'
             other.mkdir()
@@ -1528,6 +1650,35 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
                 assert file.read_text() == f'{marker} {line}\n'
                 s.send('gcc\x13')
                 assert file.read_text() == line + '\n'
+        elif what == 'docker-syntax':
+            for name, lang, body, colors in [
+                ('Dockerfile', 'Dockerfile',
+                 'FROM python:${TAG} AS build\nCOPY --from=build /src /app\nRUN echo "$HOME"\n',
+                 [(141, 'FROM'), (150, 'python:'), (215, '${TAG}'), (141, 'AS'),
+                  (111, 'build'), (117, '--from'), (215, '$HOME')]),
+                ('api.Dockerfile', 'Dockerfile',
+                 'from alpine\nENV PORT=8080\n# инструкция\n',
+                 [(141, 'from'), (117, 'PORT'), (103, '# инструкция')]),
+                ('compose.yaml', 'Docker Compose',
+                 'services:\n  app:\n    image: api:${TAG:-latest}\n    ports: ["8080:80"]\n',
+                 [(141, 'services'), (117, 'app'), (141, 'image'), (215, '${TAG:-latest}'),
+                  (141, 'ports'), (150, '"8080:80"')]),
+                ('docker-compose.override.yml', 'Docker Compose',
+                 'services:\n  db:\n    environment:\n      URL: "$DB_URL" # dev\n',
+                 [(141, 'environment'), (117, 'URL'), (215, '$DB_URL'), (103, '# dev')]),
+            ]:
+                file = root/name
+                file.write_text(body)
+                s.send(f' ff{name}\r')
+                s.wait(f'{lang}  UTF-8')
+                s.wait(f'NORMAL {name}')
+                for color, token in colors:
+                    pattern = fr'38;5;{color};48;5;\d+m'.encode() + re.escape(token.encode())
+                    assert re.search(pattern, s.screen), (name, token)
+                s.send('\x1f\x13')
+                assert file.read_text() == '# ' + body
+                s.send('gcc\x13')
+                assert file.read_text() == body
         elif what == 'yaml':
             for name in ['config.yml', 'deploy.yaml']:
                 file = root/name
@@ -1585,6 +1736,33 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
             settings.write_text('{"surround_selection":false}')
             s.send(':reload\ru0ve(\x13')
             assert file.read_text() == 'life()\nnext\n'
+        elif what == 'enter':
+            # Exercise Enter beyond both the ruler and the visible editor width.
+            prefix = 'Длинная строка ' * 8
+            for name, line, check in [
+                ('example.py', f'message = f"{prefix}{{1 + 2}} конец"',
+                 f'assert message == "{prefix}3 конец"'),
+                ('example.rs', f'fn main() {{ let message = "{prefix}3 конец";',
+                 f'assert_eq!(message, "{prefix}3 конец"); }}'),
+            ]:
+                file = root/name
+                original = line + '\n' + check + '\n'
+                file.write_text(original)
+                s.send(f' ff{name}\r')
+                s.wait(name + ' ×')
+                s.send('A' + '\x1b[D' * (6 if name.endswith('.py') else 7))
+                s.send('\r\x13')
+                s.wait('Сохранено')
+                assert len(file.read_text().splitlines()) == 3, file.read_text()
+                if name.endswith('.py'):
+                    subprocess.run([sys.executable, file], check=True)
+                else:
+                    binary = root/'assert-string'
+                    subprocess.run(['rustc', file, '-o', binary], check=True)
+                    subprocess.run([binary], check=True)
+                s.send('\x1b')
+                s.send('u\x13')
+                assert file.read_text() == original
         elif what == 'line-edit':
             file = root/'demo.py'
             original = file.read_text()
@@ -2249,7 +2427,7 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
                 s.wait('#edit')
     finally:
         # A failed terminal assertion may leave the shell reading keystrokes.
-        s.close(what == 'memory' or (what == 'shell' and sys.exc_info()[0] is not None))
+        s.close(what == 'memory' or (what in ('shell', 'drag-scroll') and sys.exc_info()[0] is not None))
     if what == 'shell':
         gone(idle)
     print(what, 'ok',flush=True)
@@ -2257,7 +2435,7 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
 
 if __name__ == '__main__':
     fonts = ['fonts'] if sys.platform == 'darwin' and not {'TMUX', 'STY'}.intersection(os.environ) else []
-    for what in (sys.argv[1:] or ['memory','shell','projects','sessions','project-search','text-search','explorer-search','file-copy','settings','ruler','paging','scrollbar','docker',*fonts,'resize','help','help-search','code-tools','yaml','database','words','external-edit','editor-copy','shared-copy','line-edit','auto-pairs','completion','edit','mouse','tabs','tab-search','no-git','git-init','git-preview','git-review','git-operations','git-compare','git-services','git-explorer','git-tree','git-commit','log-copy','python-project','python-dap','python-tty','python-steps','rust']):
+    for what in (sys.argv[1:] or ['memory','shell','projects','sessions','project-search','text-search','explorer-search','file-copy','settings','ruler','wrap','paging','scrollbar','docker',*fonts,'resize','help','help-search','code-tools','yaml','docker-syntax','database','words','external-edit','editor-copy','shared-copy','drag-scroll','enter','line-edit','auto-pairs','completion','edit','mouse','tabs','tab-search','no-git','git-init','git-preview','git-review','git-operations','git-compare','git-services','git-explorer','git-tree','git-commit','log-copy','python-project','python-dap','python-tty','python-steps','rust']):
         with tempfile.TemporaryDirectory() as d:
             project = Path(d) / 'project'
             project.mkdir()

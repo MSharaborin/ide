@@ -12,10 +12,10 @@ impl Shell {
                 if x < next {
                     continue;
                 }
-                let bg = if self
+                let bg = if g
                     .selection
                     .as_ref()
-                    .is_some_and(|sel| sel.contains(row, x))
+                    .is_some_and(|sel| sel.contains(g.first_visible() + row, x))
                 {
                     24
                 } else {
