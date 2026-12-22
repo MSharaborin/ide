@@ -1,5 +1,5 @@
 use super::emulator::Grid;
-type Point = (usize, usize); // visible row, column
+type Point = (usize, usize); // row in the scrollback buffer, column
 
 pub struct Selection {
     pub start: Point,
@@ -16,7 +16,7 @@ impl Selection {
         let ((y1, x1), (y2, x2)) = (self.start.min(self.end), self.start.max(self.end));
         let mut text = String::new();
         for y in y1..=y2 {
-            let row = grid.visible(y);
+            let row = &grid.lines[y];
             let mut left = if y == y1 { x1 } else { 0 };
             if left > 0 && row.cells[left].ch == '\0' {
                 left -= 1;

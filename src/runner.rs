@@ -14,6 +14,7 @@ pub struct Log {
     pub lines: VecDeque<String>,
     bytes: usize,
     pub scroll: usize,
+    pub wrap: crate::wrap::Layout,
     pub drag: Option<crate::log_selection::Drag>,
     pub output: crate::log_selection::Output,
     partial: bool,
@@ -28,7 +29,32 @@ impl Log {
     }
 
     pub fn first_visible(&self, height: usize) -> usize {
-        self.lines.len().saturating_sub(height + self.scroll)
+        self.screen_len().saturating_sub(height + self.scroll)
+    }
+
+    pub fn screen_len(&self) -> usize {
+        self.wrap.len(self.lines.len())
+    }
+
+    pub fn sync_wrap(&mut self, width: usize) {
+        if width == self.wrap.width {
+            return;
+        }
+        let anchor = (self.scroll > 0).then(|| self.wrap.part(self.first_visible(1)));
+        self.wrap.sync(
+            width,
+            self.lines
+                .iter()
+                .map(|line| crate::log_selection::plain(line)),
+        );
+        if width > 0 {
+            self.output.left = 0;
+        }
+        if let Some(part) = anchor {
+            self.scroll = self
+                .screen_len()
+                .saturating_sub(self.wrap.visual(part.row, part.col) + 1);
+        }
     }
 
     pub fn append(&mut self, s: &str) {
@@ -49,27 +75,34 @@ impl Log {
     fn push_lines(&mut self, s: &str, replacing_tail: bool) {
         self.partial = false;
         for (i, line) in s.lines().enumerate() {
+            let replacing = replacing_tail && i == 0;
+            let before = self.screen_len() + usize::from(replacing);
+            if replacing {
+                self.wrap.invalidate(self.lines.len());
+            }
             let limit = self.max_bytes.unwrap_or(2 * 1024 * 1024);
             let mut end = line.len().min(limit);
             while !line.is_char_boundary(end) {
                 end -= 1
             }
+            if self.wrap.width > 0 {
+                self.wrap.push(&crate::log_selection::plain(&line[..end]));
+            }
             self.lines.push_back(line[..end].to_owned());
             self.bytes += end;
-            if (self.scroll > 0 || self.drag.is_some() || self.output.cursor.is_some())
-                && !(replacing_tail && i == 0)
-            {
-                self.scroll += 1
+            if self.scroll > 0 || self.drag.is_some() || self.output.cursor.is_some() {
+                self.scroll = (self.scroll + self.screen_len()).saturating_sub(before);
             }
             while self.bytes > limit || self.lines.len() > 5000 {
                 self.bytes -= self.lines.pop_front().unwrap().len();
+                self.wrap.discard_first();
                 self.output.discard_first_row();
                 if self.drag.as_mut().is_some_and(|d| !d.discard_first_row()) {
                     self.drag = None;
                 }
             }
         }
-        self.scroll = self.scroll.min(self.lines.len().saturating_sub(1));
+        self.scroll = self.scroll.min(self.screen_len().saturating_sub(1));
     }
 }
 

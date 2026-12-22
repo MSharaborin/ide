@@ -2462,6 +2462,58 @@ fn yaml_viewport_follows_edits_and_comments() {
 }
 
 #[test]
+fn docker_filenames_comments_and_cached_continuations() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("Dockerfile");
+    fs::write(&path, "RUN echo \\\n  FROM scratch").unwrap();
+    let mut b = Buffer::load(&path).unwrap();
+    let second_line = |b: &Buffer| {
+        let mut color = None;
+        b.syntax_at(1).spans(&b.lines[1], |text, fg| {
+            if text == "FROM" {
+                color = Some(fg);
+            }
+        });
+        color
+    };
+    assert_eq!(second_line(&b), Some(syntax::TEXT));
+    b.toggle_comment().unwrap();
+    assert_eq!(second_line(&b), Some(syntax::PURPLE));
+    b.undo();
+    assert_eq!(second_line(&b), Some(syntax::TEXT));
+    for (name, language) in [
+        ("Dockerfile", "Dockerfile"),
+        ("Dockerfile.dev", "Dockerfile"),
+        ("api.DOCKERFILE", "Dockerfile"),
+        ("Containerfile", "Dockerfile"),
+        ("docker-compose.yml", "Docker Compose"),
+        ("docker-compose.override.yaml", "Docker Compose"),
+        ("docker-compose-dev.yml", "Docker Compose"),
+        ("compose.YAML", "Docker Compose"),
+        ("Compose.prod.yml", "Docker Compose"),
+        ("composer.yml", "YAML"),
+        ("dockerfile.yml", "YAML"),
+        ("stack.yml", "YAML"),
+    ] {
+        b.rename(dir.path().join(name));
+        assert_eq!(b.lang(), language, "{name}");
+        b.anchor = Some(Selection::Lines(1));
+        b.toggle_comment().unwrap();
+        assert_eq!(b.lines[1], "  # FROM scratch");
+        b.toggle_comment().unwrap();
+        assert_eq!(b.lines[1], "  FROM scratch");
+    }
+    for name in [
+        "Dockerfile.dockerignore",
+        "Dockerfiles",
+        "compose.yaml.example",
+    ] {
+        b.rename(dir.path().join(name));
+        assert_eq!(b.lang(), "Text", "{name}");
+    }
+}
+
+#[test]
 fn database_extensions_and_line_comments() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("query.sql");

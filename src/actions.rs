@@ -767,6 +767,9 @@ impl App {
     }
 
     pub fn handle(&mut self, key: Key) -> io::Result<()> {
+        if !matches!(key, Mouse(_, _, 32)) {
+            self.drag_scroll = None;
+        }
         // A late Git response must not steal focus after the user starts working.
         self.restoring.active = None;
         if self.before_mouse_copy.is_some() && !self.editor_selection() {
@@ -784,14 +787,33 @@ impl App {
             return Ok(());
         }
         if let Some(start) = self.editor_drag.take()
-            && let Mouse(x, y, 32) | Release(x, y) = key
+            && let Mouse(x, y, 32 | 64 | 65) | Release(x, y) = key
         {
             let (side, bottom) = self.layout();
-            if let Some(b) = self.tabs.get_mut(self.tab) {
-                let row = (b.top + y.clamp(2, bottom.saturating_sub(1).max(2)) - 2)
-                    .min(b.lines.len() - 1);
+            let (w, h) = self.size;
+            if w >= 48
+                && h >= 12
+                && self.view == View::File
+                && let Some(b) = self.tabs.get_mut(self.tab)
+            {
                 let code = side + ui::gutter_width(b.lines.len());
-                b.click(row, b.left + x.saturating_sub(code));
+                let columns = (b.wrap.width == 0).then_some(code..w);
+                let (dx, dy) = drag_scroll::motion(&mut self.drag_scroll, &key, 2..bottom, columns);
+                let top = b.screen_top();
+                let old = (b.left, top);
+                let last = b.screen_len().saturating_sub(bottom - 2);
+                b.set_screen_top(top.saturating_add_signed(dy).min(last.max(top)));
+                let visual = (b.screen_top() + y.clamp(2, bottom - 1) - 2).min(b.screen_len() - 1);
+                let part = b.wrap.part(visual);
+                let row = part.row;
+                if dx != 0 {
+                    let limit = terminal::columns(&b.lines[row]).saturating_sub(w - code - 1);
+                    b.left = b.left.saturating_add_signed(dx).min(limit);
+                }
+                if (dx, dy) != (0, 0) && old == (b.left, b.screen_top()) {
+                    self.drag_scroll = None;
+                }
+                b.click(row, b.left + part.column(x.min(w - 1).saturating_sub(code)));
                 b.anchor = ((b.y, b.x) != start).then_some(Selection::Text(start.0, start.1));
                 if matches!(key, Mouse(..)) {
                     self.editor_drag = Some(start);
@@ -1228,15 +1250,17 @@ impl App {
         match key {
             Left => b.x = b.x.saturating_sub(1),
             Right => b.x = (b.x + 1).min(b.len()),
-            Up => b.shift(-1),
-            Down => b.shift(1),
+            Up => b.move_screen(-1),
+            Down => b.move_screen(1),
             Home => b.x = 0,
             End => b.x = b.len(),
+            Enter if self.insert || matches!(b.lang(), "Python" | "Rust") => {
+                b.enter(self.insert, self.settings.tab_size(), auto_pairs);
+            }
             _ if self.insert => match key {
                 Ch(c) => b.type_char(c, auto_pairs),
                 Paste(s) => b.insert(&s),
                 Tab => b.insert(&" ".repeat(self.settings.tab_size())),
-                Enter => b.newline(self.settings.tab_size(), auto_pairs),
                 Back => b.backspace(auto_pairs),
                 Delete => b.erase(false),
                 _ => (),
@@ -1261,8 +1285,8 @@ impl App {
             }
             Ch('h') => b.x = b.x.saturating_sub(1),
             Ch('l') => b.x = (b.x + 1).min(b.len()),
-            Ch('j') => b.shift(1),
-            Ch('k') => b.shift(-1),
+            Ch('j') => b.move_screen(1),
+            Ch('k') => b.move_screen(-1),
             Ch('w') => b.word(false),
             Ch('e') => b.word_end(),
             Ch('b') => b.word(true),
@@ -1320,7 +1344,7 @@ impl App {
         log.scroll = log
             .scroll
             .saturating_add_signed(n)
-            .min(log.lines.len().saturating_sub(1));
+            .min(log.screen_len().saturating_sub(1));
     }
     fn panel_key(&mut self, key: Key) -> io::Result<()> {
         if self.panel != Some(Panel::Git) {

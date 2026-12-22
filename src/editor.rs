@@ -1,4 +1,5 @@
 use crate::terminal::{columns, width};
+mod newline;
 use std::{
     collections::{BTreeSet, VecDeque},
     fs, io,
@@ -95,6 +96,8 @@ pub struct Buffer {
     pub y: usize,
     pub x: usize,
     pub top: usize,
+    pub wrap: crate::wrap::Layout,
+    pub wrap_skip: usize,
     pub left: usize,
     pub anchor: Option<Selection>,
     pub points: BTreeSet<usize>,
@@ -181,6 +184,8 @@ impl Buffer {
             x: 0,
             y: 0,
             top: 0,
+            wrap: Default::default(),
+            wrap_skip: 0,
             left: 0,
             anchor: None,
             points: BTreeSet::new(),
@@ -296,14 +301,15 @@ impl Buffer {
         self.go(self.y.saturating_add_signed(delta), self.x)
     }
     pub fn page(&mut self, height: usize, down: bool) {
+        let top = self.screen_top();
         if down {
             // A centered jump near EOF can already put the last line above the bottom.
-            let last_top = self.lines.len().saturating_sub(height);
-            self.top = (self.top + height).min(last_top.max(self.top));
-            self.shift(height as isize);
+            let last_top = self.screen_len().saturating_sub(height);
+            self.set_screen_top((top + height).min(last_top.max(top)));
+            self.move_screen(height as isize);
         } else {
-            self.top = self.top.saturating_sub(height);
-            self.shift(-(height as isize));
+            self.set_screen_top(top.saturating_sub(height));
+            self.move_screen(-(height as isize));
         }
     }
     pub fn word(&mut self, back: bool) {
@@ -387,25 +393,32 @@ impl Buffer {
         columns(&self.line()[..byte(self.line(), self.x)])
     }
     pub fn click(&mut self, y: usize, col: usize) {
-        self.go(y, 0);
-        let mut n = 0;
-        self.x = self
-            .line()
-            .chars()
-            .take_while(|&c| {
-                n += width(c);
-                n <= col
-            })
-            .count();
+        self.y = y.min(self.lines.len() - 1);
+        let part = self.wrap.part(self.wrap.visual(self.y, col));
+        let mut n = part.col;
+        self.x = part.character
+            + part
+                .text(self.line())
+                .chars()
+                .take_while(|&c| {
+                    n += width(c);
+                    n <= col
+                })
+                .count();
     }
     pub fn follow(&mut self, h: usize, w: usize) {
-        self.top = self.top.min(self.y).max((self.y + 1).saturating_sub(h));
-        let col = self.col();
-        self.left = self.left.min(col).max((col + 1).saturating_sub(w));
+        let (row, col) = self.screen_cursor();
+        self.set_screen_top(self.screen_top().min(row).max((row + 1).saturating_sub(h)));
+        self.left = if self.wrap.width > 0 {
+            0
+        } else {
+            self.left.min(col).max((col + 1).saturating_sub(w))
+        };
     }
     fn swap(&mut self, c: Change) -> Change {
         self.analysis.take();
         self.syntax.get_mut().invalidate(c.start);
+        self.wrap.invalidate(c.start);
         self.anchor = None;
         let count = c.old.len();
         // Include the boundary just after the edit so a deletion can leave a
@@ -526,15 +539,15 @@ impl Buffer {
         self.insert(&c.to_string());
     }
 
-    fn empty_pair(&self) -> Option<char> {
-        let (before, after) = self.line().split_at(byte(self.line(), self.x));
+    fn empty_pair(&self, x: usize) -> Option<char> {
+        let (before, after) = self.line().split_at(byte(self.line(), x));
         let open = before.chars().next_back()?;
         let close = closing(open)?;
         (after.starts_with(close) && !escaped(&before[..before.len() - 1])).then_some(open)
     }
 
     pub fn backspace(&mut self, auto_pairs: bool) {
-        if auto_pairs && self.empty_pair().is_some() {
+        if auto_pairs && self.empty_pair(self.x).is_some() {
             let at = byte(self.line(), self.x);
             let mut line = self.line().to_owned();
             // Both delimiters are ASCII, even when the surrounding text is not.
@@ -756,7 +769,7 @@ impl Buffer {
 
     pub fn toggle_comment(&mut self) -> io::Result<()> {
         let (marker, prefix) = match self.lang() {
-            "Python" | "TOML" | "YAML" => ("#", "# "),
+            "Python" | "TOML" | "YAML" | "Dockerfile" | "Docker Compose" => ("#", "# "),
             "Rust" | "MongoDB" => ("//", "// "),
             "SQL" | "PostgreSQL" => ("--", "-- "),
             _ => {
@@ -906,13 +919,16 @@ impl Buffer {
         self.insert_at(self.x + usize::from(!insert), "\n");
     }
     pub fn newline(&mut self, tab_size: usize, auto_pairs: bool) {
+        self.newline_at(self.x, tab_size, auto_pairs);
+    }
+    fn newline_at(&mut self, x: usize, tab_size: usize, auto_pairs: bool) {
         let indent: String = self
             .line()
             .chars()
-            .take(self.x)
+            .take(x)
             .take_while(|c| c.is_whitespace())
             .collect();
-        let extra = if self.line()[..byte(self.line(), self.x)]
+        let extra = if self.line()[..byte(self.line(), x)]
             .trim_end()
             .ends_with(['{', ':', '[', '('])
         {
@@ -920,11 +936,11 @@ impl Buffer {
         } else {
             String::new()
         };
-        if auto_pairs && matches!(self.empty_pair(), Some('(' | '[' | '{')) {
-            self.insert(&format!("\n{indent}{extra}\n{indent}"));
+        if auto_pairs && matches!(self.empty_pair(x), Some('(' | '[' | '{')) {
+            self.insert_at(x, &format!("\n{indent}{extra}\n{indent}"));
             self.go(self.y - 1, indent.chars().count() + tab_size);
         } else {
-            self.insert(&format!("\n{indent}{extra}"));
+            self.insert_at(x, &format!("\n{indent}{extra}"));
         }
     }
     pub fn paste(&mut self, register: &Register, below: bool) {
@@ -1004,9 +1020,17 @@ impl Buffer {
             Some("py" | "pyw" | "pyi") => "Python",
             Some("toml") => "TOML",
             Some(ext) if ext.eq_ignore_ascii_case("yml") || ext.eq_ignore_ascii_case("yaml") => {
-                "YAML"
+                if crate::syntax::is_compose(&self.path) {
+                    "Docker Compose"
+                } else {
+                    "YAML"
+                }
             }
-            Some("md" | "markdown") => "Markdown",
+            Some(ext) if ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown") => {
+                "Markdown"
+            }
+            Some(ext) if ext.eq_ignore_ascii_case("txt") => "Text",
+            _ if crate::syntax::is_dockerfile(&self.path) => "Dockerfile",
             _ => crate::syntax::database::language(&self.path).unwrap_or("Text"),
         }
     }

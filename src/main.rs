@@ -7,6 +7,7 @@ mod debug;
 mod definition;
 mod diff;
 mod docker;
+mod drag_scroll;
 mod editor;
 mod explorer;
 #[cfg(target_os = "macos")]
@@ -33,6 +34,7 @@ mod terminal;
 mod test_run;
 mod ui;
 mod workflow;
+mod wrap;
 
 use color::Color;
 use debug::Debugger;
@@ -170,6 +172,7 @@ struct App {
     ruff: ruff::Checker,
     jumps: Vec<definition::Position>,
     editor_drag: Option<(usize, usize)>,
+    drag_scroll: Option<drag_scroll::DragScroll>,
     scrollbar_drag: bool,
     last_editor_click: Option<((usize, usize), std::time::Instant)>,
     completion: Option<completion::Completion>,
@@ -225,6 +228,7 @@ impl App {
             ruff: Default::default(),
             jumps: vec![],
             editor_drag: None,
+            drag_scroll: None,
             scrollbar_drag: false,
             last_editor_click: None,
             completion: None,
@@ -280,9 +284,15 @@ impl App {
             && self.tabs.get(self.tab).is_some_and(|b| b.anchor.is_some())
     }
     fn center_editor_cursor(&mut self) {
-        let height = self.layout().1.saturating_sub(2);
+        let (side, bottom) = self.layout();
+        let height = bottom.saturating_sub(2);
         let b = &mut self.tabs[self.tab];
-        b.top = b.y.saturating_sub(height / 2);
+        let width = self
+            .size
+            .0
+            .saturating_sub(side + ui::gutter_width(b.lines.len()));
+        b.sync_wrap(&self.settings, width);
+        b.set_screen_top(b.screen_row().saturating_sub(height / 2));
     }
     fn editor_focus(&mut self) {
         self.insert = false;
@@ -300,6 +310,7 @@ impl App {
             let size = term.size();
             if size != self.size {
                 redraw = true;
+                self.drag_scroll = None;
                 self.size = size
             }
             match self.tick() {
@@ -322,13 +333,23 @@ impl App {
             } else {
                 120
             };
-            if let Some(key) = input.key(timeout, self.shell.as_ref().map(shell::Shell::poll_fd))?
+            let selecting = self.editor_drag.is_some()
+                || self.dragging_log()
+                || (self.shell_focused()
+                    && self.shell.as_ref().is_some_and(shell::Shell::dragging));
+            if !selecting {
+                self.drag_scroll = None;
+            }
+            let timeout = self
+                .drag_scroll
+                .as_ref()
+                .map_or(timeout, |s| s.timeout(timeout));
+            let key = input.key(timeout, self.shell.as_ref().map(shell::Shell::poll_fd))?;
+            if let Some(key) = key.or_else(|| self.drag_scroll.as_ref()?.repeat())
                 && key != Key::Unknown
                 && (self.resize.is_some()
-                    || self.editor_drag.is_some()
+                    || selecting
                     || self.scrollbar_drag
-                    || self.dragging_log()
-                    || self.shell.as_ref().is_some_and(shell::Shell::dragging)
                     || !matches!(key, Key::Release(..) | Key::Mouse(_, _, 32..=63)))
             {
                 self.message.clear();

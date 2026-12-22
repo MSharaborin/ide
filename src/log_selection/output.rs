@@ -89,9 +89,10 @@ pub fn character(line: &str, target: usize) -> (usize, usize) {
 
 impl Log {
     pub fn output_point(&self) -> Point {
-        self.output
-            .cursor
-            .unwrap_or((self.lines.len().saturating_sub(self.scroll + 1), 0))
+        self.output.cursor.unwrap_or_else(|| {
+            let part = self.wrap.part(self.first_visible(1));
+            (part.row, part.col)
+        })
     }
 
     pub fn reveal_output(&mut self, height: usize, width: usize) {
@@ -101,18 +102,22 @@ impl Log {
         let Some(line) = self.lines.get(row) else {
             return;
         };
-        let top = self
-            .first_visible(height)
-            .min(row)
-            .max((row + 1).saturating_sub(height));
-        self.scroll = self.lines.len().saturating_sub(top + height);
         let line = plain(line);
         let (byte, col) = character(&line, col);
+        let visual = self.wrap.visual(row, col);
+        let top = self
+            .first_visible(height)
+            .min(visual)
+            .max((visual + 1).saturating_sub(height));
+        self.scroll = self.screen_len().saturating_sub(top + height);
+        self.output.cursor = Some((row, col));
+        if self.wrap.width > 0 {
+            return;
+        }
         let size = line[byte..]
             .chars()
             .next()
             .map_or(1, crate::terminal::width);
-        self.output.cursor = Some((row, col));
         self.output.left = self
             .output
             .left
@@ -238,13 +243,16 @@ impl App {
                     Up | Ch('k') => -1,
                     _ => 1,
                 };
-                let at = row.saturating_add_signed(step).min(last);
-                nav.move_to((at, col));
+                let visual = log.wrap.visual(row, col);
+                let len = log.wrap.len(log.lines.len());
+                let at = visual.saturating_add_signed(step).min(len - 1);
+                let part = log.wrap.part(at);
+                nav.move_to((part.row, part.column(col - log.wrap.part(visual).col)));
                 if matches!(key, PgUp | PgDn) {
                     log.scroll = log
                         .scroll
                         .saturating_add_signed(-step)
-                        .min(log.lines.len().saturating_sub(page));
+                        .min(len.saturating_sub(page));
                 }
             }
             Left | Right | Ch('h' | 'l' | '0' | '$') | Home | End => {
@@ -291,6 +299,38 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wrapped_stream_keeps_logical_search_and_copy_across_resize_and_trim() {
+        let mut log = Log::with_limit(32);
+        log.push("1234567890");
+        log.sync_wrap(4);
+        log.append("\x1b[31mаб");
+        log.scroll = 1;
+        log.append("вгде\x1b[0m\n");
+        assert_eq!(log.screen_len(), 5);
+        assert_eq!(log.scroll, 2);
+        log.search_output("где").unwrap();
+        log.reveal_output(1, 4);
+        assert_eq!(log.first_visible(1), 3);
+        log.output.anchor = Some((1, 3));
+        log.output.move_to((1, 5));
+        log.reveal_output(1, 4);
+        assert_eq!(log.first_visible(1), 4);
+        assert_eq!(log.output.left, 0);
+        log.push("next123");
+        assert_eq!(log.lines.len(), 2);
+        assert_eq!(log.screen_len(), 4);
+        assert_eq!(log.first_visible(1), 1);
+        assert_eq!(log.wrap.part(2).row, 1);
+        for width in [3, 0, 10, 4] {
+            log.sync_wrap(width);
+            log.reveal_output(1, width.max(3));
+            assert_eq!(log.output.selection().unwrap().selected_text(&log), "где");
+            assert_eq!(log.output_point(), (0, 5));
+            assert_eq!(log.first_visible(1), usize::from(matches!(width, 3 | 4)));
+        }
+    }
 
     #[test]
     fn search_wraps_both_ways_and_reveals_matches_in_long_colored_lines() {

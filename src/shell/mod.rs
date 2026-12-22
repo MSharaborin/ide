@@ -13,7 +13,6 @@ use std::process::Command;
 pub struct Shell {
     pty: Pty,
     grid: Grid,
-    selection: Option<Selection>,
 }
 
 pub enum Action {
@@ -28,12 +27,11 @@ impl Shell {
         self.pty.poll_fd()
     }
     pub fn dragging(&self) -> bool {
-        self.selection.is_some()
+        self.grid.selection.is_some()
     }
 
     fn update(&mut self, w: usize, h: usize) -> io::Result<bool> {
         if self.grid.w != w || self.grid.h != h {
-            self.selection = None;
             self.pty.resize(w, h)?;
             self.grid.resize(w, h);
         }
@@ -53,7 +51,7 @@ impl Shell {
         Ok(changed)
     }
     pub fn scroll(&mut self, delta: isize) {
-        self.selection = None;
+        self.grid.selection = None;
         self.grid.scroll(delta);
     }
 }
@@ -107,7 +105,6 @@ impl App {
             self.shell = Some(Shell {
                 pty,
                 grid: Grid::new(w, h, config["scrollback"].as_u64().unwrap_or(5000) as usize),
-                selection: None,
             });
         }
         if focus {
@@ -143,6 +140,7 @@ impl App {
         }
         let (w, h) = self.shell_size();
         let sh = self.shell.as_mut().unwrap();
+        sh.grid.allow_wrap = self.settings.line_wrap("terminal");
         match sh.update(w, h) {
             Ok(changed) => changed && visible,
             Err(e) => {
@@ -204,7 +202,7 @@ impl App {
         let bytes = input::encode(key, sh.grid.application, sh.grid.bracketed);
         if !bytes.is_empty() {
             sh.grid.offset = 0;
-            sh.selection = None;
+            sh.grid.selection = None;
             sh.pty.send(&bytes)?;
         }
         Ok(())
@@ -220,23 +218,36 @@ impl App {
         };
         let (x, y) = match *key {
             Key::Mouse(x, y, 0) if (top..top + sh.grid.h).contains(&y) => (x, y),
-            Key::Mouse(x, y, 32) | Key::Release(x, y) if sh.dragging() => (x, y),
-            _ => return Ok(false),
+            Key::Mouse(x, y, 32 | 64 | 65) | Key::Release(x, y) if sh.dragging() => (x, y),
+            _ => {
+                sh.grid.selection = None;
+                return Ok(false);
+            }
         };
-        let point = (
-            y.saturating_sub(top).min(sh.grid.h - 1),
-            x.min(sh.grid.w - 1),
-        );
+        let (_, dy) = drag_scroll::motion(&mut self.drag_scroll, key, top..top + sh.grid.h, None);
+        if dy != 0 {
+            let old = sh.grid.offset;
+            sh.grid.scroll(-dy);
+            if old == sh.grid.offset {
+                self.drag_scroll = None;
+            }
+        }
+        let row = y.saturating_sub(top).min(sh.grid.h - 1);
+        let mut col = x.min(sh.grid.w - 1);
+        if col > 0 && sh.grid.visible(row).cells[col].ch == '\0' {
+            col -= 1;
+        }
+        let point = (sh.grid.first_visible() + row, col);
         if matches!(key, Key::Mouse(_, _, 0)) {
             self.focus = Focus::Panel;
             self.prefix.clear();
             self.insert = false;
             self.completion = None;
-            sh.selection = Some(Selection {
+            sh.grid.selection = Some(Selection {
                 start: point,
                 end: point,
             });
-        } else if let Some(mut selection) = sh.selection.take() {
+        } else if let Some(mut selection) = sh.grid.selection.take() {
             selection.end = point;
             if matches!(key, Key::Release(..)) {
                 let text = selection.text(&sh.grid);
@@ -250,7 +261,7 @@ impl App {
                     }
                 }
             } else {
-                sh.selection = Some(selection);
+                sh.grid.selection = Some(selection);
             }
         }
         Ok(true)
@@ -284,6 +295,22 @@ mod tests {
     }
 
     #[test]
+    fn terminal_wrap_setting_survives_reset_and_respects_application_mode() {
+        let mut g = Grid::new(4, 4, 0);
+        g.allow_wrap = false;
+        g.feed(b"\x1bc\x1b[?7h123456\r\nAB", &mut Vec::new());
+        assert_eq!((g.x, g.y), (2, 1));
+        assert!(!g.visible(0).wrapped);
+        assert_eq!(g.visible(0).cells[3].ch, '4');
+        g.allow_wrap = true;
+        g.feed(b"CDE", &mut Vec::new());
+        assert!(g.visible(1).wrapped);
+        assert_eq!(g.visible(2).cells[0].ch, 'E');
+        g.feed(b"\x1b[?7l123456", &mut Vec::new());
+        assert_eq!(g.y, 2);
+    }
+
+    #[test]
     fn scrollback_and_selection_across_wrapped_lines() {
         let mut g = Grid::new(5, 3, 1);
         g.feed(b"old\r\n1234567\r\nend\r\n!", &mut Vec::new());
@@ -300,6 +327,25 @@ mod tests {
         g.resize(5, 1);
         g.scroll(10);
         assert_eq!(g.visible(0).cells[0].ch, 'e');
+    }
+
+    #[test]
+    fn selection_follows_retained_rows_as_terminal_output_arrives() {
+        let mut g = Grid::new(6, 2, 3);
+        let mut reply = Vec::new();
+        g.feed(b"a\r\nb\r\nc\r\nd", &mut reply);
+        g.selection = Some(Selection {
+            start: (3, 0),
+            end: (1, 0),
+        });
+        g.feed(b"\r\ne", &mut reply);
+        assert_eq!(g.visible(0).cells[0].ch, 'c');
+        g.scroll(5);
+        assert_eq!(g.selection.as_ref().unwrap().text(&g), "b\nc\nd");
+        g.feed(b"\r\nf", &mut reply);
+        assert_eq!(g.selection.as_ref().unwrap().text(&g), "b\nc\nd");
+        g.feed(b"\r\ng", &mut reply);
+        assert!(g.selection.is_none());
     }
 
     #[test]

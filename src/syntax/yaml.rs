@@ -1,7 +1,8 @@
-use super::{BLUE, CYAN, DIM, GOLD, GREEN, PURPLE, TEXT};
+use super::{BLUE, CYAN, DIM, GOLD, GREEN, PURPLE, TEXT, docker};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct Yaml {
+    compose: bool,
     block: Option<usize>,
     flow: usize,
     quote: Option<char>,
@@ -45,6 +46,13 @@ fn scalar_color(s: &str) -> u8 {
 }
 
 impl Yaml {
+    pub fn compose() -> Self {
+        Self {
+            compose: true,
+            ..Self::default()
+        }
+    }
+
     fn quoted(&mut self, s: &str, quote: char) -> usize {
         let start = usize::from(self.quote.is_none());
         self.quote = Some(quote);
@@ -67,7 +75,11 @@ impl Yaml {
         let indent = line.len() - line.trim_start_matches(' ').len();
         if let Some(min) = self.block {
             if indent >= min || line.trim().is_empty() {
-                emit(line, GREEN);
+                if self.compose {
+                    docker::interpolate(line, GREEN, &mut emit);
+                } else {
+                    emit(line, GREEN);
+                }
                 return;
             }
             self.block = None;
@@ -76,6 +88,7 @@ impl Yaml {
         let mut s = line;
         while let Some(c) = s.chars().next() {
             let flow = self.flow > 0;
+            let single_quoted = self.quote.unwrap_or(c) == '\'';
             let (len, color) = if self.quote.is_some() || matches!(c, '\'' | '"') {
                 let end = self.quoted(s, self.quote.unwrap_or(c));
                 let key = self.quote.is_none() && s[end..].trim_start().starts_with(':');
@@ -134,7 +147,14 @@ impl Yaml {
                 };
                 (token.len(), color)
             };
-            emit(&s[..len], color);
+            let token = &s[..len];
+            if self.compose && color == CYAN && docker::compose_key(token) {
+                emit(token, PURPLE);
+            } else if self.compose && color == GREEN && !single_quoted {
+                docker::interpolate(token, GREEN, &mut emit);
+            } else {
+                emit(token, color);
+            }
             s = &s[len..];
         }
     }

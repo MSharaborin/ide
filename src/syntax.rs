@@ -1,6 +1,10 @@
 pub mod database;
+mod docker;
 pub mod python;
+pub mod rust;
 mod yaml;
+
+pub use docker::{is_compose, is_dockerfile};
 
 pub const TEXT: u8 = 189;
 pub const BLUE: u8 = 111;
@@ -32,7 +36,9 @@ pub fn keywords(lang: &str) -> &'static [&'static str] {
 pub enum State {
     Plain(&'static str),
     Python(python::Python),
+    Rust(rust::Rust),
     Yaml(yaml::Yaml),
+    Dockerfile(docker::Dockerfile),
     Database(database::Query),
 }
 
@@ -40,7 +46,10 @@ impl State {
     fn new(lang: &'static str) -> Self {
         match lang {
             "Python" => Self::Python(python::Python::default()),
+            "Rust" => Self::Rust(rust::Rust::default()),
             "YAML" => Self::Yaml(yaml::Yaml::default()),
+            "Docker Compose" => Self::Yaml(yaml::Yaml::compose()),
+            "Dockerfile" => Self::Dockerfile(docker::Dockerfile::default()),
             "SQL" | "PostgreSQL" | "MongoDB" => {
                 Self::Database(database::Query::new(lang == "MongoDB"))
             }
@@ -54,7 +63,11 @@ impl State {
             Self::Python(python) => {
                 python.spans(line, emit);
             }
+            Self::Rust(rust) => {
+                rust.spans(line, emit);
+            }
             Self::Yaml(yaml) => yaml.spans(line, emit),
+            Self::Dockerfile(docker) => docker.spans(line, emit),
             Self::Database(query) => query.spans(line, emit),
         }
     }
@@ -121,7 +134,7 @@ fn plain_spans<'a>(lang: &str, mut s: &'a str, mut emit: impl FnMut(&'a str, u8)
         return;
     }
     while !s.is_empty() {
-        if lang == "Rust" && s.starts_with("//") || lang == "TOML" && s.starts_with('#') {
+        if lang == "TOML" && s.starts_with('#') {
             emit(s, DIM);
             break;
         }

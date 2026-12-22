@@ -1,7 +1,12 @@
 mod output;
 pub use output::{Output, character};
 
-use crate::{App, Key, Log, Panel, editor::Register, resize::Divider, terminal::width};
+use crate::{
+    App, Key, Log, Panel, drag_scroll,
+    editor::Register,
+    resize::Divider,
+    terminal::{columns, width},
+};
 use regex::Regex;
 use std::{borrow::Cow, io, ops::Range, sync::LazyLock};
 
@@ -143,23 +148,36 @@ impl App {
             _ => &mut self.log,
         };
         // While selecting, wheel events belong to the log, even over the Git tree.
-        if let Key::Mouse(_, _, button @ (64 | 65)) = *key {
-            log.scroll = log
-                .scroll
-                .saturating_add_signed(if button == 64 { 3 } else { -3 })
-                .min(log.lines.len().saturating_sub(height));
-        }
+        let horizontal = (log.wrap.width == 0).then_some(left..w);
+        let (dx, dy) = drag_scroll::motion(&mut self.drag_scroll, key, first_y..h - 2, horizontal);
+        let old = (log.output.left, log.scroll);
+        log.scroll = log
+            .scroll
+            .saturating_add_signed(-dy)
+            .min(log.screen_len().saturating_sub(height));
         let row = log.first_visible(height) + y.saturating_sub(first_y).min(height - 1);
-        let point_row = row.min(log.lines.len().saturating_sub(1));
-        let offset = if interactive
-            && log.output.left > 0
+        let part = log.wrap.part(row.min(log.screen_len().saturating_sub(1)));
+        let point_row = part.row;
+        if dx != 0
+            && let Some(line) = log.lines.get(point_row)
+        {
+            let limit = columns(&plain(line)).saturating_sub(w - left);
+            log.output.left = log.output.left.saturating_add_signed(dx).min(limit);
+        }
+        if (dx, dy) != (0, 0) && old == (log.output.left, log.scroll) {
+            self.drag_scroll = None;
+        }
+        let offset = if log.output.left > 0
             && let Some(line) = log.lines.get(point_row)
         {
             character(&plain(line), log.output.left).1
         } else {
             0
         };
-        let point = (point_row, x.min(w - 1).saturating_sub(left) + offset);
+        let point = (
+            point_row,
+            part.column(x.min(w - 1).saturating_sub(left)) + offset,
+        );
         if let Some(mut selection) = drag
             && !matches!(key, Key::Mouse(_, _, 0))
         {
@@ -167,6 +185,8 @@ impl App {
             if matches!(key, Key::Release(..)) {
                 if interactive {
                     log.output.click(point);
+                } else {
+                    log.output.left = 0;
                 }
                 let text = selection.text(log);
                 if !text.is_empty() {
@@ -177,7 +197,7 @@ impl App {
             }
             return Ok(true);
         }
-        if (first_y..h - 2).contains(&y) && x >= left && row < log.lines.len() {
+        if (first_y..h - 2).contains(&y) && x >= left && row < log.screen_len() {
             if interactive {
                 log.output.click(point);
             }
