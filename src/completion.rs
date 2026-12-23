@@ -1,12 +1,21 @@
 use super::*;
 use std::collections::BTreeSet;
 
+mod rust;
+
+pub fn rust_builtin(name: &str) -> bool {
+    rust::PRELUDE.contains(&name)
+}
+
+#[derive(Default)]
 pub struct Completion {
     pub items: Vec<String>,
     pub selected: usize,
     pub local_count: usize,
     pub paths: bool,
     prefix: String,
+    rust: Vec<rust::Item>,
+    navigated: bool,
     pub area: Option<(usize, usize, usize, usize, usize)>,
 }
 
@@ -35,20 +44,38 @@ pub fn path_context(b: &Buffer) -> Option<&str> {
     }
 }
 
-fn context(b: &Buffer) -> Option<(&str, &str)> {
+struct Context<'a> {
+    head: &'a str,
+    prefix: &'a str,
+    rust_field: bool,
+}
+
+fn context(b: &Buffer) -> Option<Context<'_>> {
     let at = editor::byte(b.line(), b.x);
     let before = &b.line()[..at];
     let prefix = before.rsplit(|c| !ident(c)).next()?;
     if prefix.starts_with(char::is_numeric) || b.line()[at..].starts_with(ident) {
         return None;
     }
-    b.syntax_at(b.y).in_code(before).then_some((before, prefix))
+    let mut state = b.syntax_at(b.y);
+    state.in_code(before).then(|| Context {
+        head: &before[..before.len() - prefix.len()],
+        prefix,
+        rust_field: matches!(state, syntax::State::Rust(rust) if rust.in_field()),
+    })
 }
 
 pub fn wants_server(b: &Buffer, manual: bool) -> bool {
-    context(b).is_some_and(|(before, prefix)| {
-        let head = &before[..before.len() - prefix.len()];
-        manual || head.ends_with('.') || (b.lang() == "Rust" && head.ends_with("::"))
+    context(b).is_some_and(|ctx| {
+        if ctx.rust_field {
+            return false;
+        }
+        manual
+            || if b.lang() == "Rust" {
+                rust::member(ctx.head)
+            } else {
+                ctx.head.ends_with('.')
+            }
     })
 }
 
@@ -90,7 +117,7 @@ impl Completion {
             paths: true,
             selected: 0,
             prefix: prefix.to_owned(),
-            area: None,
+            ..Self::default()
         })
     }
 
@@ -99,10 +126,35 @@ impl Completion {
         if keywords.is_empty() {
             return None;
         }
-        let (before, prefix) = context(b)?;
-        let at = before.len();
-        if !manual && prefix.chars().count() < 2 {
-            return None;
+        let Context {
+            head,
+            prefix,
+            rust_field,
+        } = context(b)?;
+        let at = head.len() + prefix.len();
+        let rust = b.lang() == "Rust";
+        let receiver = if rust && rust::member(head) {
+            Some(rust::receiver_key(head)?)
+        } else {
+            None
+        };
+        let keywords = if receiver.is_some() {
+            &[][..]
+        } else {
+            keywords
+        };
+        let mut items: Vec<String> = keywords
+            .iter()
+            .filter(|&&k| !rust_field && k.starts_with(prefix) && k != prefix)
+            .map(|&k| k.to_owned())
+            .collect();
+        let min_chars = if rust_field { 1 } else { 2 };
+        if !manual && receiver.is_none() && prefix.chars().count() < min_chars {
+            return if rust && !prefix.is_empty() {
+                Self::local(prefix, items)
+            } else {
+                None
+            };
         }
 
         let mut names = BTreeSet::new();
@@ -116,12 +168,13 @@ impl Completion {
                 return;
             }
             budget -= line.len() + 1;
-            if !line.contains(prefix) {
+            if !line.contains(receiver.unwrap_or(prefix)) {
                 return;
             }
             // Scan the whole line so the text following an f-string field stays literal.
             let mut end = 0;
             b.syntax_at(row).spans(line, |token, color| {
+                let start = end;
                 end += token.len();
                 if row == b.y && end == at {
                     return;
@@ -131,8 +184,20 @@ impl Completion {
                     && token.starts_with(|c: char| c == '_' || c.is_alphabetic())
                     && !matches!(color, syntax::DIM | syntax::GREEN)
                     && !keywords.contains(&token)
+                    && !(rust_field && color == syntax::BLUE)
+                    && receiver.is_none_or(|key| {
+                        line[..start]
+                            .strip_suffix(key)
+                            .is_some_and(|before| !before.ends_with(ident))
+                    })
                 {
-                    if token == prefix {
+                    if rust
+                        && line[end..].starts_with('!')
+                        && !line[end..].starts_with("!=")
+                        && token.len() <= 256
+                    {
+                        names.insert(format!("{token}!"));
+                    } else if token == prefix {
                         exact = true;
                     } else if token.len() <= 256 {
                         names.insert(token.to_owned());
@@ -149,27 +214,92 @@ impl Completion {
                 scan(b.y + distance);
             }
         }
-        if exact && !manual {
+        if receiver.is_some() {
+            return Self::local(prefix, names.into_iter().collect());
+        }
+        if exact && !manual && (!rust || items.is_empty()) {
             return None;
         }
-        let mut items: Vec<_> = names.into_iter().collect();
-        items.extend(
-            keywords
-                .iter()
-                .filter(|&&k| k.starts_with(prefix) && k != prefix)
-                .map(|&k| k.to_owned()),
-        );
-        if items.is_empty() {
-            return None;
+        if rust && !rust_field {
+            items.extend(names);
+            if !prefix.is_empty() {
+                for &word in rust::PRELUDE {
+                    if word.starts_with(prefix)
+                        && word != prefix
+                        && !items.iter().any(|name| name == word)
+                    {
+                        items.push(word.into());
+                    }
+                }
+            }
+        } else {
+            items.splice(..0, names);
         }
-        Some(Self {
+        Self::local(prefix, items)
+    }
+
+    fn local(prefix: &str, items: Vec<String>) -> Option<Self> {
+        (!items.is_empty()).then(|| Self {
             local_count: items.len(),
-            paths: false,
             items,
-            selected: 0,
             prefix: prefix.to_owned(),
-            area: None,
+            ..Self::default()
         })
+    }
+
+    // Refilter the previous reply while rust-analyzer processes the new prefix.
+    pub fn refresh(b: &Buffer, manual: bool, old: Option<Self>, auto_pairs: bool) -> Option<Self> {
+        let local = Self::new(b, manual);
+        let Some(old) = old.filter(|m| !m.rust.is_empty()) else {
+            return local;
+        };
+        let Context { head, prefix, .. } = context(b)?;
+        if !rust::member(head) {
+            return local;
+        }
+        let mut menu = local.unwrap_or_else(|| Self {
+            prefix: prefix.into(),
+            ..Self::default()
+        });
+        menu.add_rust_items(old.rust, b, auto_pairs);
+        (!menu.items.is_empty()).then_some(menu)
+    }
+
+    fn add_rust_items(&mut self, mut candidates: Vec<rust::Item>, b: &Buffer, auto_pairs: bool) {
+        let tail = b.line()[editor::byte(b.line(), b.x)..].trim_start();
+        if !auto_pairs || tail.starts_with('(') || tail.starts_with("::") {
+            for item in &mut candidates {
+                item.call = None;
+            }
+        }
+        self.items.truncate(self.local_count);
+        let local = &self.items[..self.local_count];
+        let extra: Vec<_> = candidates
+            .iter()
+            .filter(|item| {
+                item.name.starts_with(&self.prefix)
+                    && (item.name != self.prefix || item.call.is_some())
+                    && !local.contains(&item.name)
+            })
+            .map(|item| item.name.clone())
+            .collect();
+        self.items.extend(extra);
+        self.rust = candidates;
+    }
+
+    fn call(&self, name: &str) -> Option<rust::Call> {
+        self.rust
+            .iter()
+            .find(|item| item.name == name)
+            .and_then(|item| item.call)
+    }
+
+    pub fn suffix(&self, name: &str) -> &'static str {
+        match self.call(name) {
+            Some(rust::Call::Empty) => "()",
+            Some(rust::Call::Arguments) => "(…)",
+            None => "",
+        }
     }
 }
 
@@ -183,6 +313,10 @@ impl App {
             return false;
         }
         let count = menu.items.len();
+        if !menu.rust.is_empty() && (matches!(key, Ch(c) if ident(*c)) || *key == Back) {
+            self.completion = Some(menu);
+            return false;
+        }
         match *key {
             Up | Ctrl('p') => menu.selected = (menu.selected + count - 1) % count,
             Down | Ctrl('n') => menu.selected = (menu.selected + 1) % count,
@@ -198,9 +332,17 @@ impl App {
                     }
                     menu.selected = first + y - top;
                 }
-                let rest = &menu.items[menu.selected][menu.prefix.len()..];
+                let name = &menu.items[menu.selected];
+                let rest = &name[menu.prefix.len()..];
                 let b = &mut self.tabs[self.tab];
-                b.insert(rest);
+                if let Some(call) = menu.call(name) {
+                    b.insert(&format!("{rest}()"));
+                    if matches!(call, rust::Call::Arguments) {
+                        b.x -= 1;
+                    }
+                } else if !rest.is_empty() {
+                    b.insert(rest);
+                }
                 if menu.paths
                     && rest.ends_with('/')
                     && let Some(path) = path_context(b)
@@ -211,6 +353,7 @@ impl App {
             }
             _ => return false,
         }
+        menu.navigated = true;
         if matches!(key, Ctrl('p' | 'n'))
             && !menu.paths
             && !self.lsp.waiting()
@@ -230,9 +373,35 @@ impl App {
         let Some(items) = result.as_array().or_else(|| result["items"].as_array()) else {
             return false;
         };
-        let Some((_, prefix)) = context(&self.tabs[self.tab]) else {
+        let Some(Context {
+            prefix,
+            rust_field: false,
+            ..
+        }) = context(&self.tabs[self.tab])
+        else {
             return false;
         };
+        if self.tabs[self.tab].lang() == "Rust" {
+            let candidates = rust::server_items(items, prefix, &self.tabs[self.tab]);
+            let mut menu = self.completion.take().unwrap_or_else(|| Completion {
+                prefix: prefix.into(),
+                ..Completion::default()
+            });
+            let selected = menu.navigated.then(|| menu.items[menu.selected].clone());
+            menu.add_rust_items(
+                candidates,
+                &self.tabs[self.tab],
+                self.settings.0["auto_pairs"] != false,
+            );
+            if menu.items.is_empty() {
+                return true;
+            }
+            menu.selected = selected
+                .and_then(|name| menu.items.iter().position(|v| *v == name))
+                .unwrap_or(if backwards { menu.items.len() - 1 } else { 0 });
+            self.completion = Some(menu);
+            return true;
+        }
         let mut extra = vec![];
         // Only accept plain identifiers. Never apply snippets or edits to other lines.
         for item in items {
@@ -279,7 +448,7 @@ impl App {
                 selected: if backwards { extra.len() - 1 } else { 0 },
                 items: extra,
                 prefix: prefix.into(),
-                area: None,
+                ..Completion::default()
             });
         }
         true

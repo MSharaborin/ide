@@ -1175,6 +1175,29 @@ fn python_completion_distinguishes_f_string_fields_from_text() {
 }
 
 #[test]
+fn rust_format_colors_named_captures_and_preserves_every_character() {
+    use syntax::{CYAN, DIM, GOLD, GREEN, TEXT};
+    let mut rust = syntax::rust::Rust::default();
+    let line = r#"println!("Итог {{literal}} \u{abcd} {result:?} {имя:>8} {0} {}", "{text}"); // {comment}"#;
+    let mut spans = Vec::new();
+    rust.spans(line, |s, c| spans.push((s, c)));
+    assert_eq!(spans.iter().map(|(s, _)| *s).collect::<String>(), line);
+    for pair in [
+        (r#""Итог {{literal}} \u{abcd} "#, GREEN),
+        ("{", CYAN),
+        ("result", TEXT),
+        (":?", GREEN),
+        ("имя", TEXT),
+        ("0", GOLD),
+        ("}", CYAN),
+        (r#""{text}""#, GREEN),
+        ("// {comment}", DIM),
+    ] {
+        assert!(spans.contains(&pair), "{pair:?} in {spans:?}");
+    }
+}
+
+#[test]
 fn python_f_string_colors_expressions_and_preserves_every_character() {
     use syntax::{BLUE, CYAN, DIM, GOLD, GREEN, PURPLE, TEXT};
     let dir = tempdir().unwrap();
@@ -1889,6 +1912,24 @@ impl Other {
     assert_eq!(b.analysis().jump(1, true, true), Some((14, 4)));
     assert_eq!(b.analysis().jump(14, true, false), Some((1, 0)));
     assert_eq!(b.analysis().jump(14, true, true), None);
+}
+
+#[test]
+fn rust_unused_names_distinguish_captures_from_literal_braces() {
+    let source = r##"fn main() {
+    let result = 5;
+    let width = 8;
+    let escaped = 1;
+    let text = 2;
+    println!(
+        r#"{{escaped}} {result:>width$}"#
+    );
+    println!("{{escaped}}");
+    let _string = "{text}";
+}"##;
+    let lines = source.lines().map(String::from).collect::<Vec<_>>();
+    let warnings = analysis::index("Rust", &lines).unused;
+    assert_eq!(warnings.keys().copied().collect::<Vec<_>>(), [3, 4]);
 }
 
 #[test]

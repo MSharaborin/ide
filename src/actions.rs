@@ -1310,8 +1310,9 @@ impl App {
             self.completion = completion::Completion::files(b, path);
         } else if suggest || member {
             self.lsp.complete(b, &self.settings, manual, backwards);
-            if suggest {
-                self.completion = completion::Completion::new(b, manual);
+            if suggest || b.lang() == "Rust" {
+                self.completion =
+                    completion::Completion::refresh(b, manual, self.completion.take(), auto_pairs);
             }
         }
         if backwards && let Some(menu) = &mut self.completion {

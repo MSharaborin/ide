@@ -562,7 +562,9 @@ impl App {
                         let width = (menu
                             .items
                             .iter()
-                            .map(|name| columns(name))
+                            .skip(first)
+                            .take(count)
+                            .map(|name| columns(name) + columns(menu.suffix(name)))
                             .max()
                             .unwrap_or_default()
                             + 7)
@@ -576,6 +578,7 @@ impl App {
                             let keyword =
                                 !menu.paths && syntax::keywords(b.lang()).contains(&name.as_str());
                             let directory = menu.paths && name.ends_with('/');
+                            let suffix = menu.suffix(name);
                             let fg = if selected {
                                 BG
                             } else if keyword || directory {
@@ -590,19 +593,22 @@ impl App {
                                 fg,
                                 bg,
                                 &format!(
-                                    " {} {}",
+                                    " {} {}{}",
                                     if directory {
                                         "dir"
                                     } else if menu.paths {
                                         "file"
-                                    } else if i >= menu.local_count {
+                                    } else if i >= menu.local_count || !suffix.is_empty() {
                                         "lsp"
                                     } else if keyword {
                                         "key"
+                                    } else if b.lang() == "Rust" && completion::rust_builtin(name) {
+                                        "std"
                                     } else {
                                         "var"
                                     },
-                                    name
+                                    name,
+                                    suffix
                                 ),
                             );
                         }
@@ -675,7 +681,7 @@ impl App {
                 w - 9,
                 CYAN,
                 BAR,
-                "TERMINAL   Ctrl+T к коду   Ctrl+C прервать",
+                "TERMINAL   Ctrl+W к коду   Ctrl+C прервать",
             );
         } else if self.docker_focused() {
             let d = &self.docker;

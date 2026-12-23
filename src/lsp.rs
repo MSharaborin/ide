@@ -601,7 +601,16 @@ impl App {
             {
                 manager.cancel();
             } else if req.started.elapsed()
-                > Duration::from_secs(if req.completion.is_some() { 5 } else { 25 })
+                > Duration::from_secs(if req.completion.is_some() {
+                    // The initial rust-analyzer readiness fallback alone can take 5 seconds.
+                    if b.is_some_and(|b| b.lang() == "Rust") {
+                        12
+                    } else {
+                        5
+                    }
+                } else {
+                    25
+                })
                 && manager.cancel()
             {
                 self.message = "Сервер языка не ответил за 25 секунд".into();
