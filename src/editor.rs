@@ -1,4 +1,5 @@
 use crate::terminal::{columns, width};
+mod angles;
 mod newline;
 use std::{
     collections::{BTreeSet, VecDeque},
@@ -520,16 +521,35 @@ impl Buffer {
     }
 
     pub fn type_char(&mut self, c: char, auto_pairs: bool) {
-        if auto_pairs && (closing(c).is_some() || matches!(c, ')' | ']' | '}')) {
+        if auto_pairs && (closing(c).is_some() || matches!(c, ')' | ']' | '}' | '<' | '>')) {
             let (before, after) = self.line().split_at(byte(self.line(), self.x));
             if !escaped(before) {
-                if matches!(c, ')' | ']' | '}' | '\'' | '"') && after.starts_with(c) {
+                let rust = self.lang() == "Rust";
+                if after.starts_with(c)
+                    && (matches!(c, ')' | ']' | '}' | '\'' | '"')
+                        || c == '>'
+                            && rust
+                            && !before.ends_with(['-', '='])
+                            && self.rust_angles(before).inside)
+                {
                     self.x += 1;
                     return;
                 }
-                if let Some(close) = closing(c)
-                    && !(c == '\'' && literal_apostrophe(before, self.lang()))
-                {
+                let close = match c {
+                    '<' if rust && !after.starts_with(['=', '<']) => {
+                        let angles = self.rust_angles(before);
+                        (angles.open && (angles.inside || !after.starts_with('>'))).then_some('>')
+                    }
+                    '\'' if literal_apostrophe(before, self.lang())
+                        || rust
+                            && before.trim_end().ends_with(',')
+                            && self.rust_angles(before).inside =>
+                    {
+                        None
+                    }
+                    _ => closing(c),
+                };
+                if let Some(close) = close {
                     self.insert(&format!("{c}{close}"));
                     self.x -= 1;
                     return;
@@ -542,7 +562,13 @@ impl Buffer {
     fn empty_pair(&self, x: usize) -> Option<char> {
         let (before, after) = self.line().split_at(byte(self.line(), x));
         let open = before.chars().next_back()?;
-        let close = closing(open)?;
+        let close = if open == '<' && after.starts_with('>') && self.lang() == "Rust" {
+            self.rust_angles(&before[..before.len() - 1])
+                .open
+                .then_some('>')?
+        } else {
+            closing(open)?
+        };
         (after.starts_with(close) && !escaped(&before[..before.len() - 1])).then_some(open)
     }
 
@@ -928,15 +954,17 @@ impl Buffer {
             .take(x)
             .take_while(|c| c.is_whitespace())
             .collect();
-        let extra = if self.line()[..byte(self.line(), x)]
-            .trim_end()
-            .ends_with(['{', ':', '[', '('])
+        let pair = auto_pairs && matches!(self.empty_pair(x), Some('(' | '[' | '{' | '<'));
+        let extra = if pair
+            || self.line()[..byte(self.line(), x)]
+                .trim_end()
+                .ends_with(['{', ':', '[', '('])
         {
             " ".repeat(tab_size)
         } else {
             String::new()
         };
-        if auto_pairs && matches!(self.empty_pair(x), Some('(' | '[' | '{')) {
+        if pair {
             self.insert_at(x, &format!("\n{indent}{extra}\n{indent}"));
             self.go(self.y - 1, indent.chars().count() + tab_size);
         } else {

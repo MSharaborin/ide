@@ -1,11 +1,9 @@
 // A file-local index shared by declaration motions and unused-name hints.
 // All spans are byte ranges into the original line. Cursor columns are characters.
 use crate::syntax;
-use regex::Regex;
 use std::{
     collections::{BTreeMap, HashSet},
     ops::Range,
-    sync::LazyLock,
 };
 
 type Position = (usize, usize);
@@ -51,85 +49,22 @@ impl Token<'_> {
     }
 }
 
-#[derive(Default)]
-struct Lexer {
-    python: syntax::python::Python,
-    end_quote: String,
-    comment_depth: usize,
-}
-
-impl Lexer {
-    fn tokens<'a>(&mut self, line: &'a str, python: bool) -> Vec<Token<'a>> {
-        let mut tokens = Vec::new();
-        let mut pos = 0;
-        if python {
-            self.python.spans(line, |text, color| {
-                if !matches!(color, syntax::GREEN | syntax::DIM)
-                    && !text.starts_with(char::is_whitespace)
-                {
-                    tokens.push(Token { text, start: pos });
-                }
-                pos += text.len();
-            });
-            return tokens;
+fn tokens<'a>(lexer: &mut syntax::State, line: &'a str) -> Vec<Token<'a>> {
+    let mut tokens = Vec::new();
+    let mut pos = 0;
+    let rust = matches!(lexer, syntax::State::Rust(_));
+    lexer.spans(line, |text, color| {
+        // Format field delimiters do not open or close Rust scopes.
+        let delimiter = rust && color == syntax::CYAN && matches!(text, "{" | "}");
+        if !delimiter
+            && !matches!(color, syntax::GREEN | syntax::DIM)
+            && !text.starts_with(char::is_whitespace)
+        {
+            tokens.push(Token { text, start: pos });
         }
-        static RS: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r##"//|/\*|[bc]?r#*"|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])'|\w+|::|==|\S"##)
-                .unwrap()
-        });
-        while pos < line.len() {
-            if !self.end_quote.is_empty() {
-                let Some(end) = line[pos..].find(&self.end_quote) else {
-                    break;
-                };
-                let escaped = self.end_quote == "\""
-                    && line[pos..pos + end]
-                        .bytes()
-                        .rev()
-                        .take_while(|&b| b == b'\\')
-                        .count()
-                        % 2
-                        == 1;
-                pos += end + self.end_quote.len();
-                if escaped {
-                    continue;
-                }
-                self.end_quote.clear();
-                continue;
-            }
-            if self.comment_depth > 0 {
-                let tail = &line[pos..];
-                if tail.starts_with("/*") {
-                    self.comment_depth += 1;
-                    pos += 2;
-                } else if tail.starts_with("*/") {
-                    self.comment_depth -= 1;
-                    pos += 2;
-                } else {
-                    pos += tail.chars().next().unwrap().len_utf8();
-                }
-                continue;
-            }
-            let Some(m) = RS.find_at(line, pos) else {
-                break;
-            };
-            pos = m.end();
-            let text = m.as_str();
-            match text {
-                "//" => break,
-                "/*" => self.comment_depth = 1,
-                "\"" => self.end_quote.push('"'),
-                _ if !text.starts_with('"') && text.ends_with('"') => {
-                    self.end_quote = format!("\"{}", "#".repeat(text.matches('#').count()));
-                }
-                _ => tokens.push(Token {
-                    text,
-                    start: m.start(),
-                }),
-            }
-        }
-        tokens
-    }
+        pos += text.len();
+    });
+    tokens
 }
 
 struct Declaration<'a> {
@@ -155,11 +90,12 @@ fn python_constant(tokens: &[Token<'_>]) -> bool {
 
 pub fn index(lang: &str, lines: &[String]) -> Index {
     let mut result = Index::default();
-    if !matches!(lang, "Rust" | "Python") {
-        return result;
-    }
+    let mut lexer = match lang {
+        "Rust" => syntax::State::Rust(Default::default()),
+        "Python" => syntax::State::Python(Default::default()),
+        _ => return result,
+    };
     let python = lang == "Python";
-    let mut lexer = Lexer::default();
     let mut declarations = Vec::new();
     let mut uses = HashSet::new();
     let mut scopes: Vec<Scope> = Vec::new();
@@ -168,7 +104,7 @@ pub fn index(lang: &str, lines: &[String]) -> Index {
     let mut continued = false;
     let mut decorated_test = false;
     for (row, line) in lines.iter().enumerate() {
-        let tokens = lexer.tokens(line, python);
+        let tokens = tokens(&mut lexer, line);
         let Some(first) = tokens.first() else {
             continue;
         };
@@ -251,17 +187,6 @@ pub fn index(lang: &str, lines: &[String]) -> Index {
                 }
             }
             if !token.ident() {
-                // Python fields are already code tokens. Rust format strings are opaque.
-                if !python && name.contains('{') {
-                    for part in name.split('{').skip(1) {
-                        if let Some((expr, _)) = part.split_once('}') {
-                            for symbol in expr.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
-                                uses.insert((scope, symbol));
-                                uses.insert((0, symbol));
-                            }
-                        }
-                    }
-                }
                 continue;
             }
             let function = if python { prev == "def" } else { prev == "fn" };

@@ -180,7 +180,7 @@ impl App {
 
     pub fn shell_key(&mut self, key: Key) -> io::Result<()> {
         use Key::*;
-        if key == Ctrl('t') {
+        if key == Ctrl('w') {
             self.editor_focus();
             return Ok(());
         }

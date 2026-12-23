@@ -96,6 +96,7 @@ impl Buffer {
                 rust::Cursor::Code
                     if (!right.is_empty() || left.ends_with(['=', '+', '-', '*', '/', '%']))
                         && !right.starts_with([')', ']', '}'])
+                        && !(before.ends_with('<') && after.starts_with('>'))
                         && (operator_boundary(left, right) || left.ends_with(',')) =>
                 {
                     Some((left.to_owned(), format!("{indent}{extra}"), right))

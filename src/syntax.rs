@@ -24,9 +24,9 @@ pub fn keywords(lang: &str) -> &'static [&'static str] {
         ],
         "Rust" => &[
             "Self", "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else",
-            "enum", "extern", "false", "fn", "for", "if", "impl", "in", "let", "loop", "match",
-            "mod", "move", "mut", "pub", "ref", "return", "self", "static", "struct", "super",
-            "trait", "true", "type", "unsafe", "use", "where", "while",
+            "enum", "extern", "fn", "for", "false", "if", "in", "impl", "let", "loop", "match",
+            "mut", "mod", "move", "pub", "return", "ref", "struct", "self", "static", "super",
+            "trait", "true", "type", "use", "unsafe", "union", "where", "while",
         ],
         _ => &[],
     }
@@ -73,6 +73,9 @@ impl State {
     }
 
     pub fn in_code(&mut self, before: &str) -> bool {
+        if let Self::Rust(rust) = self {
+            return matches!(rust.spans(before, |_, _| {}), rust::Cursor::Code) || rust.in_field();
+        }
         if let Self::Python(python) = self {
             return python.spans(before, |_, _| {});
         }

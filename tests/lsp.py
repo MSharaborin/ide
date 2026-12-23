@@ -78,7 +78,8 @@ def simulated(root, settings):
         s.send(' ffdemo.py\r')
         s.wait('!    2')
         s.wait('┃')
-        assert '\x1b[19;38H\x1b[38;2;255;135;135;48;5;234m┃'.encode() in s.screen
+        # In a short file the scrollbar marker aligns with source line 2.
+        assert '\x1b[4;38H\x1b[38;2;255;135;135;48;5;234m┃'.encode() in s.screen
         first = pid(s, 'ty')
         s.send(']d')
         s.wait('ty · current')
@@ -172,11 +173,37 @@ def live(root, settings):
         s.close(keys='\x1b:qa!\r')
 
 
+def rust_completion(root, settings):
+    (root/'src').mkdir()
+    (root/'Cargo.toml').write_text('[package]\nname="sample"\nversion="0.1.0"\nedition="2024"\n')
+    source = root/'src/main.rs'
+    source.write_text('fn main() {\n    let mut list = Vec::<u32>::new();\n    list\n}\n')
+    s = Session(root)
+    try:
+        s.send(' ffmain.rs\r:3\rA.pu')
+        s.wait('lsp push(…)', 14)
+        assert 'key pub' not in s.read(.01)
+        s.send('\r42);\x1b:w\r')
+        assert 'list.push(42);' in source.read_text()
+        s.send('olist.le')
+        s.wait('lsp len()')
+        assert 'key let' not in s.read(.01)
+        s.send('\r;\x1b:w\r')
+        assert 'list.len();' in source.read_text()
+        s.send('oString::ne')
+        s.wait('lsp new()')
+        s.send('\r;\x1b:w\r')
+        assert 'String::new();' in source.read_text()
+        print('rust-analyzer methods and associated functions ok')
+    finally:
+        s.close(keys='\x1b:qa!\r')
+
+
 if __name__ == '__main__':
     if sys.argv[1:] == ['server']:
         server()
     else:
-        for case in ([simulated, live] if 'live' in sys.argv else [simulated]):
+        for case in ([simulated, live, rust_completion] if 'live' in sys.argv else [simulated]):
             with tempfile.TemporaryDirectory() as d:
                 project = Path(d)/'project'
                 project.mkdir()
