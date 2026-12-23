@@ -1,3 +1,4 @@
+mod c;
 pub mod database;
 mod docker;
 pub mod python;
@@ -16,6 +17,67 @@ pub const CYAN: u8 = 117;
 
 pub fn keywords(lang: &str) -> &'static [&'static str] {
     match lang {
+        "C" => &[
+            "auto",
+            "break",
+            "case",
+            "char",
+            "const",
+            "continue",
+            "default",
+            "do",
+            "double",
+            "else",
+            "enum",
+            "extern",
+            "float",
+            "for",
+            "goto",
+            "if",
+            "inline",
+            "int",
+            "long",
+            "register",
+            "restrict",
+            "return",
+            "short",
+            "signed",
+            "sizeof",
+            "static",
+            "struct",
+            "switch",
+            "typedef",
+            "union",
+            "unsigned",
+            "void",
+            "volatile",
+            "while",
+            "_Alignas",
+            "_Alignof",
+            "_Atomic",
+            "_Bool",
+            "_Complex",
+            "_Generic",
+            "_Imaginary",
+            "_Noreturn",
+            "_Static_assert",
+            "_Thread_local",
+            "alignas",
+            "alignof",
+            "bool",
+            "constexpr",
+            "false",
+            "nullptr",
+            "static_assert",
+            "thread_local",
+            "true",
+            "typeof",
+            "typeof_unqual",
+            "_BitInt",
+            "_Decimal32",
+            "_Decimal64",
+            "_Decimal128",
+        ],
         "Python" => &[
             "False", "None", "True", "and", "as", "assert", "async", "await", "break", "case",
             "class", "continue", "def", "del", "elif", "else", "except", "finally", "for", "from",
@@ -34,6 +96,7 @@ pub fn keywords(lang: &str) -> &'static [&'static str] {
 
 #[derive(Clone, PartialEq, Eq)]
 pub enum State {
+    C(c::C),
     Plain(&'static str),
     Python(python::Python),
     Rust(rust::Rust),
@@ -45,6 +108,7 @@ pub enum State {
 impl State {
     fn new(lang: &'static str) -> Self {
         match lang {
+            "C" => Self::C(c::C::default()),
             "Python" => Self::Python(python::Python::default()),
             "Rust" => Self::Rust(rust::Rust::default()),
             "YAML" => Self::Yaml(yaml::Yaml::default()),
@@ -59,6 +123,9 @@ impl State {
 
     pub fn spans<'a>(&mut self, line: &'a str, emit: impl FnMut(&'a str, u8)) {
         match self {
+            Self::C(c) => {
+                c.spans(line, emit);
+            }
             Self::Plain(lang) => plain_spans(lang, line, emit),
             Self::Python(python) => {
                 python.spans(line, emit);
@@ -73,6 +140,9 @@ impl State {
     }
 
     pub fn in_code(&mut self, before: &str) -> bool {
+        if let Self::C(c) = self {
+            return c.spans(before, |_, _| {});
+        }
         if let Self::Rust(rust) = self {
             return matches!(rust.spans(before, |_, _| {}), rust::Cursor::Code) || rust.in_field();
         }

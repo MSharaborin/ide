@@ -51,6 +51,15 @@
     "diagnostics": true,
     "enabled": true,
     "idle_timeout": 60,
+    "clangd": {
+      "enabled": true,
+      "args": [
+        "-j=2",
+        "--background-index=false",
+        "--clang-tidy=false",
+        "--pch-storage=disk"
+      ]
+    },
     "rust_analyzer": {
       "enabled": true,
       "settings": {
@@ -116,6 +125,9 @@
   },
   "tools": {
     "cargo": null,
+    "clang": null,
+    "clangd": null,
+    "clang_format": null,
     "debugpy_adapter": null,
     "lldb_dap": null,
     "python": null,

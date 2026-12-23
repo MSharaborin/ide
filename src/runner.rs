@@ -110,6 +110,8 @@ impl Log {
 pub enum Kind {
     Run,
     Build,
+    CBuild(bool),
+    Format,
     Metadata(bool),
     TestSelection,
     Dap,
@@ -145,6 +147,7 @@ pub struct Job {
     child: Child,
     pub rx: Receiver<Msg>,
     pub cancelled: bool,
+    pub build_dir: Option<tempfile::TempDir>,
 }
 impl Job {
     pub fn spawn(cmd: &mut Command, kind: Kind, dir: &Path) -> io::Result<Self> {
@@ -166,8 +169,8 @@ impl Job {
         } else {
             cmd.process_group(0);
         }
-        // Index operations supply a file of NUL-delimited paths as stdin.
-        if !matches!(kind, Kind::Index { .. }) {
+        // Index operations and clang-format supply their own input files.
+        if !matches!(kind, Kind::Index { .. } | Kind::Format) {
             cmd.stdin(if protocol {
                 Stdio::piped()
             } else {
@@ -189,7 +192,8 @@ impl Job {
             let result = match mode {
                 Kind::Dap | Kind::LanguageServer => packets(out, &tx),
                 Kind::Run => stream(out, |text| tx.send(Msg::Stream(text)).is_ok()),
-                Kind::Ruff
+                Kind::Format
+                | Kind::Ruff
                 | Kind::Status(_)
                 | Kind::Remotes
                 | Kind::Branches
@@ -217,6 +221,7 @@ impl Job {
             kind,
             rx,
             cancelled: false,
+            build_dir: None,
         })
     }
     pub fn pid(&self) -> u32 {

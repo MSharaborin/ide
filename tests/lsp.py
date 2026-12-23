@@ -1,4 +1,4 @@
-"""PTY tests. Run with 'live' to also exercise installed rust-analyzer and Ruff."""
+"""PTY tests. Run with 'live' to also exercise installed clangd, rust-analyzer and Ruff."""
 import ctypes
 import json
 import os
@@ -199,11 +199,62 @@ def rust_completion(root, settings):
         s.close(keys='\x1b:qa!\r')
 
 
+def clangd(root, settings):
+    (root/'note.md').write_text('notes\n')
+    (root/'user.h').write_text('struct User { int age; };\nstatic inline int twice(int n) { return n * 2; }\n')
+    source = root/'main.c'
+    source.write_text('#include "user.h"\n#include <stdio.h>\nint main(void) {\n'
+                      '    struct User value = {21};\n    struct User *user = &value;\n'
+                      '    return twice(1);\n}\n')
+    settings.write_text(json.dumps({'lsp': {'idle_timeout': 1}}))
+    s = Session(root)
+    try:
+        s.send(' ffnote.md\r:lsp\r')
+        s.wait('clangd —')
+        s.send(' ffmain.c\r')
+        first = pid(s, 'clangd')
+        s.send(':6\r0' + 'l'*12 + 'gd')
+        s.wait('Определение · Ctrl+O назад', 12)
+        s.wait('C  UTF-8')
+        s.wait('static inline int twice')
+        assert pid(s, 'clangd') == first
+        s.send(' rr')
+        s.wait('файл .c с функцией main')
+        s.send('\x0f:5\rouser->')
+        s.wait('lsp age')
+        s.send('ag\r;\x1bovalue.a')
+        s.wait('lsp age')
+        s.send('\r;\x1bopri')
+        s.wait('lsp printf(…)')
+        s.send('\r"ok");\x1b:w\r')
+        assert 'user->age;' in source.read_text()
+        assert 'value.age;' in source.read_text()
+        assert 'printf("ok");' in source.read_text()
+        s.send('oint broken = ;\x1b')
+        s.wait('!    9')
+        s.send(']d')
+        s.wait('clangd ·')
+        s.send(':e!\r q')
+        s.send(' q', 1.4)
+        s.send(':lsp\r')
+        s.wait('clangd —')
+        s.send(' ffuser.h\r')
+        assert pid(s, 'clangd') != first
+        settings.write_text(json.dumps({'lsp': {'clangd': {'enabled': False}}}))
+        s.send(':reload\r:lsp\r')
+        s.wait('clangd —')
+        s.send('ochar *name;\x1bona')
+        s.wait('var name')
+        print('clangd navigation, diagnostics, completions and lifecycle ok')
+    finally:
+        s.close(keys='\x1b:qa!\r')
+
+
 if __name__ == '__main__':
     if sys.argv[1:] == ['server']:
         server()
     else:
-        for case in ([simulated, live, rust_completion] if 'live' in sys.argv else [simulated]):
+        for case in ([simulated, live, rust_completion, clangd] if 'live' in sys.argv else [simulated]):
             with tempfile.TemporaryDirectory() as d:
                 project = Path(d)/'project'
                 project.mkdir()

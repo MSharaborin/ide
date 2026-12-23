@@ -99,7 +99,7 @@ class Session:
 def test(root, what):
     settings = root.parent / '.config/ide/settings.json'
     # Measure the standalone editor and exercise the built-in analysis in isolation.
-    if what in ('memory', 'shell', 'enter', 'wrap', 'drag-scroll', 'ruler', 'scrollbar', 'code-tools', 'shared-copy', 'external-edit', 'test-python', 'test-rust'):
+    if what in ('memory', 'shell', 'enter', 'wrap', 'drag-scroll', 'ruler', 'scrollbar', 'code-tools', 'shared-copy', 'external-edit', 'test-python', 'test-rust', 'c', 'c-dap'):
         settings.parent.mkdir(parents=True)
         settings.write_text(json.dumps({'lsp': {'enabled': False}, 'ruff': {'on_save': False}}))
     if what == 'settings':
@@ -118,6 +118,11 @@ def test(root, what):
     (root/'Cargo.toml').write_text('[package]\nname="sample"\nversion="0.1.0"\nedition="2024"\n')
     (root/'src/main.rs').write_text('fn main(){\n let number = 42;\n let result = number+1;\n println!("result {}", result);\n}\n')
     (root/'demo.py').write_text('number = 42\nresult = number+1\nprint("result", result)\n')
+    if what in ('c', 'c-dap'):
+        (root/'src/value.h').write_text('#define BASE 21\n')
+        (root/'src/test file.c').write_text('#include "value.h"\n#include <stdio.h>\nint main(void){\n'
+                                             '    int number=BASE*2;\n    printf("value=%d\\n",number);\n'
+                                             '    return 0;\n}\n')
     if what in ('python-project', 'definition'):
         env = root.parent / 'test-env'
         subprocess.run([sys.executable, '-m', 'venv', '--without-pip', env], check=True)
@@ -1851,6 +1856,34 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
             s.send('\rif list.len() < 3 && 1<<2 == 4 {}\x13')
             assert rust.read_text().endswith('if list.len() < 3 && 1<<2 == 4 {}')
             s.send('\x1b')
+        elif what in ('c', 'c-dap'):
+            file = root/'src/test file.c'
+            original = file.read_text()
+            s.send(' fftest file.c\r')
+            s.wait('C  UTF-8')
+            s.send(':4\ronu')
+            s.wait('var number')
+            s.send('\x1b:e!\r:4\rore')
+            s.wait('key return')
+            s.send('\x1b:e!\r:4\rA // unsaved\x1b:fmt\r')
+            s.wait('Файл отформатирован')
+            s.wait('number = BASE * 2; // unsaved')
+            assert file.read_text() == original
+            s.send('u')
+            s.wait('number=BASE*2; // unsaved')
+            s.send(':e!\r rr')
+            s.wait('exit code 0', 12)
+            s.wait('value=42')
+            assert not (root/'a.out').exists() and not (root/'src/a.out').exists()
+            if what == 'c-dap':
+                s.send(':5\r db dd')
+                s.wait('LOCALS', 30)
+                s.wait('number = 42')
+                s.send(' dc')
+                s.wait('exit code 0', 10)
+            s.send(':4\rA invalid_name;\x1b rr')
+            s.wait('exit code 1', 12)
+            assert 'Run C' not in s.read(.01)
         elif what == 'completion':
             s.send(' ffdemo.py\rGi')
             s.send('nu')

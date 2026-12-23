@@ -391,7 +391,16 @@ impl App {
             return Err(io::Error::other("Уже запущено · Space r s"));
         }
         if self.tabs.is_empty() && !self.tree.root.join("Cargo.toml").is_file() {
-            return Err(io::Error::other("Откройте файл Python или проект Cargo"));
+            return Err(io::Error::other("Откройте файл .c, .py или проект Cargo"));
+        }
+        if self
+            .tabs
+            .get(self.tab)
+            .is_some_and(|b| b.path.extension().is_some_and(|ext| ext == "h"))
+        {
+            return Err(io::Error::other(
+                "Для запуска откройте файл .c с функцией main",
+            ));
         }
         self.save_all()?;
         let b = self.tabs.get(self.tab);
@@ -399,13 +408,16 @@ impl App {
             .map(|b| b.path.clone())
             .unwrap_or_else(|| self.tree.root.join("Cargo.toml"));
         let py = b.is_some_and(|b| b.lang() == "Python");
+        let c = b.is_some_and(|b| b.lang() == "C");
         self.log = Log::default();
         self.exe = None;
         self.raw.clear();
         self.panel(if debug { Panel::Debug } else { Panel::Output }, false);
         self.editor_focus();
         let root = &self.tree.root;
-        if py {
+        if c {
+            self.build_c(&path, debug)?;
+        } else if py {
             let mut cmd = Command::new(self.settings.python(root));
             cmd.envs(self.settings.python_env(root)?)
                 .arg("-u")
@@ -423,7 +435,7 @@ impl App {
         } else {
             self.cargo_dir = self
                 .cargo_project_dir(&path)
-                .ok_or_else(|| io::Error::other("Нет Cargo.toml или активного .py"))?;
+                .ok_or_else(|| io::Error::other("Нет Cargo.toml или активного .py, .c"))?;
             self.job = Some(Job::spawn(
                 Command::new(self.settings.tool("cargo").unwrap_or("cargo")).args([
                     "metadata",
@@ -606,8 +618,13 @@ impl App {
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     let Some(code) = job.finished()? else { break };
-                    let job = self.job.take().unwrap();
+                    let mut job = self.job.take().unwrap();
                     match job.kind {
+                        Kind::CBuild(debug) if code == 0 && !job.cancelled => {
+                            let dir = job.build_dir.take().unwrap();
+                            self.run_c(dir, debug)?;
+                        }
+                        Kind::Format => self.finish_format_c(code, job.cancelled)?,
                         Kind::TestSelection => {
                             if let Err(e) = self.finish_test_selection(code, job.cancelled) {
                                 self.log.push(&e.to_string());

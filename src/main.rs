@@ -1,5 +1,6 @@
 mod actions;
 mod analysis;
+mod c;
 mod clipboard;
 mod color;
 mod completion;
@@ -158,6 +159,7 @@ struct App {
     debug: Debugger,
     raw: Vec<u8>,
     exe: Option<PathBuf>,
+    format_target: Option<(PathBuf, std::time::Instant)>,
     bins: Vec<(String, String)>,
     cargo_dir: PathBuf,
     size: (usize, usize),
@@ -214,6 +216,7 @@ impl App {
             debug: Debugger::default(),
             raw: vec![],
             exe: None,
+            format_target: None,
             bins: vec![],
             cargo_dir: dir,
             size: (100, 30),
