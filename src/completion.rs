@@ -2,6 +2,7 @@ use super::*;
 use std::collections::BTreeSet;
 
 mod rust;
+mod server;
 
 pub fn rust_builtin(name: &str) -> bool {
     rust::PRELUDE.contains(&name)
@@ -14,7 +15,7 @@ pub struct Completion {
     pub local_count: usize,
     pub paths: bool,
     prefix: String,
-    rust: Vec<rust::Item>,
+    candidates: Vec<server::Item>,
     navigated: bool,
     pub area: Option<(usize, usize, usize, usize, usize)>,
 }
@@ -71,11 +72,10 @@ pub fn wants_server(b: &Buffer, manual: bool) -> bool {
             return false;
         }
         manual
-            || if b.lang() == "Rust" {
-                rust::member(ctx.head)
-            } else {
-                ctx.head.ends_with('.')
-            }
+            || server::member(b.lang(), ctx.head)
+            || (b.lang() == "C"
+                && ctx.prefix.chars().count() >= 3
+                && !syntax::keywords("C").contains(&ctx.prefix))
     })
 }
 
@@ -133,8 +133,8 @@ impl Completion {
         } = context(b)?;
         let at = head.len() + prefix.len();
         let rust = b.lang() == "Rust";
-        let receiver = if rust && rust::member(head) {
-            Some(rust::receiver_key(head)?)
+        let receiver = if matches!(b.lang(), "Rust" | "C") && server::member(b.lang(), head) {
+            Some(server::receiver_key(head)?)
         } else {
             None
         };
@@ -247,25 +247,30 @@ impl Completion {
         })
     }
 
-    // Refilter the previous reply while rust-analyzer processes the new prefix.
+    // Refilter the previous reply while the server processes the new prefix.
     pub fn refresh(b: &Buffer, manual: bool, old: Option<Self>, auto_pairs: bool) -> Option<Self> {
         let local = Self::new(b, manual);
-        let Some(old) = old.filter(|m| !m.rust.is_empty()) else {
+        let Some(old) = old.filter(|m| !m.candidates.is_empty()) else {
             return local;
         };
         let Context { head, prefix, .. } = context(b)?;
-        if !rust::member(head) {
+        if !server::member(b.lang(), head) {
             return local;
         }
         let mut menu = local.unwrap_or_else(|| Self {
             prefix: prefix.into(),
             ..Self::default()
         });
-        menu.add_rust_items(old.rust, b, auto_pairs);
+        menu.add_server_items(old.candidates, b, auto_pairs);
         (!menu.items.is_empty()).then_some(menu)
     }
 
-    fn add_rust_items(&mut self, mut candidates: Vec<rust::Item>, b: &Buffer, auto_pairs: bool) {
+    fn add_server_items(
+        &mut self,
+        mut candidates: Vec<server::Item>,
+        b: &Buffer,
+        auto_pairs: bool,
+    ) {
         let tail = b.line()[editor::byte(b.line(), b.x)..].trim_start();
         if !auto_pairs || tail.starts_with('(') || tail.starts_with("::") {
             for item in &mut candidates {
@@ -284,11 +289,11 @@ impl Completion {
             .map(|item| item.name.clone())
             .collect();
         self.items.extend(extra);
-        self.rust = candidates;
+        self.candidates = candidates;
     }
 
-    fn call(&self, name: &str) -> Option<rust::Call> {
-        self.rust
+    fn call(&self, name: &str) -> Option<server::Call> {
+        self.candidates
             .iter()
             .find(|item| item.name == name)
             .and_then(|item| item.call)
@@ -296,8 +301,8 @@ impl Completion {
 
     pub fn suffix(&self, name: &str) -> &'static str {
         match self.call(name) {
-            Some(rust::Call::Empty) => "()",
-            Some(rust::Call::Arguments) => "(…)",
+            Some(server::Call::Empty) => "()",
+            Some(server::Call::Arguments) => "(…)",
             None => "",
         }
     }
@@ -313,7 +318,7 @@ impl App {
             return false;
         }
         let count = menu.items.len();
-        if !menu.rust.is_empty() && (matches!(key, Ch(c) if ident(*c)) || *key == Back) {
+        if !menu.candidates.is_empty() && (matches!(key, Ch(c) if ident(*c)) || *key == Back) {
             self.completion = Some(menu);
             return false;
         }
@@ -337,7 +342,7 @@ impl App {
                 let b = &mut self.tabs[self.tab];
                 if let Some(call) = menu.call(name) {
                     b.insert(&format!("{rest}()"));
-                    if matches!(call, rust::Call::Arguments) {
+                    if matches!(call, server::Call::Arguments) {
                         b.x -= 1;
                     }
                 } else if !rest.is_empty() {
@@ -381,14 +386,14 @@ impl App {
         else {
             return false;
         };
-        if self.tabs[self.tab].lang() == "Rust" {
-            let candidates = rust::server_items(items, prefix, &self.tabs[self.tab]);
+        if matches!(self.tabs[self.tab].lang(), "Rust" | "C") {
+            let candidates = server::server_items(items, prefix, &self.tabs[self.tab]);
             let mut menu = self.completion.take().unwrap_or_else(|| Completion {
                 prefix: prefix.into(),
                 ..Completion::default()
             });
             let selected = menu.navigated.then(|| menu.items[menu.selected].clone());
-            menu.add_rust_items(
+            menu.add_server_items(
                 candidates,
                 &self.tabs[self.tab],
                 self.settings.0["auto_pairs"] != false,

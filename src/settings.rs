@@ -127,6 +127,7 @@ impl Settings {
             "lsp",
             "ruff",
             "lsp/rust_analyzer",
+            "lsp/clangd",
             "lsp/ty",
             "lsp/rust_analyzer/settings",
             "lsp/ty/settings",
@@ -166,6 +167,7 @@ impl Settings {
             "lsp/completion",
             "lsp/diagnostics",
             "lsp/rust_analyzer/enabled",
+            "lsp/clangd/enabled",
             "lsp/ty/enabled",
             "ruff/on_save",
         ] {
@@ -177,6 +179,18 @@ impl Settings {
                     "settings.json · {key} ожидает true или false"
                 )));
             }
+        }
+        if let Some(args) = data.pointer("/lsp/clangd/args")
+            && !args.as_array().is_some_and(|args| {
+                args.iter().all(|arg| {
+                    arg.as_str()
+                        .is_some_and(|s| !s.trim().is_empty() && !s.contains('\0'))
+                })
+            })
+        {
+            return Err(io::Error::other(
+                "settings.json · lsp.clangd.args ожидает массив аргументов",
+            ));
         }
         for &(section, key) in COLOR_FIELDS {
             if let Some(value) = data[section].get(key)
@@ -624,8 +638,11 @@ impl App {
         let rust = both
             || before["rust_analyzer"] != after["rust_analyzer"]
             || self.settings.tool("rust_analyzer") != next.tool("rust_analyzer");
-        if rust || python {
-            self.reset_servers(rust, python);
+        let c = both
+            || before["clangd"] != after["clangd"]
+            || self.settings.tool("clangd") != next.tool("clangd");
+        if rust || python || c {
+            self.reset_servers(rust, python, c);
         }
         if reset_ruff {
             self.ruff = Default::default();
@@ -864,6 +881,11 @@ mod tests {
             r#"{"surround_selection": "false"}"#,
             r#"{"tools": {"python": ""}}"#,
             r#"{"lsp": {"enabled": "true"}}"#,
+            r#"{"lsp": {"clangd": false}}"#,
+            r#"{"lsp": {"clangd": {"enabled": 1}}}"#,
+            r#"{"lsp": {"clangd": {"args": "-j=2"}}}"#,
+            r#"{"lsp": {"clangd": {"args": ["-j=2", 7]}}}"#,
+            r#"{"tools": {"clang": ""}}"#,
             r#"{"lsp": {"idle_timeout": -1}}"#,
             r#"{"lsp": {"ty":{"settings":{"diagnosticMode":"workspace"}}}}"#,
             r#"{"lsp": {"ty":{"settings":{"configuration":42}}}}"#,

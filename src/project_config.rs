@@ -131,7 +131,7 @@ impl App {
             let old = (self.settings.sources(root), self.settings.venv(root));
             self.settings.1 = next;
             if old != (self.settings.sources(root), self.settings.venv(root)) {
-                self.reset_servers(false, true);
+                self.reset_servers(false, true, false);
             }
         }
         for name in [LOCAL, SHARED] {

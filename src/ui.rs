@@ -618,7 +618,7 @@ impl App {
         } else {
             let y = bottom / 2;
             for (i, label) in [
-                "  IDE  /  Rust + Python",
+                "  IDE  /  Rust + Python + C",
                 "  Space f f   Открыть файл",
                 "  Space f g   Поиск текста",
                 "  Space g g   Git",

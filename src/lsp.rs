@@ -90,6 +90,7 @@ impl Request {
 
 #[derive(Default)]
 pub struct Manager {
+    clangd: Slot,
     rust: Slot,
     python: Slot,
     pending: Option<Request>,
@@ -124,6 +125,7 @@ struct Client {
 
 fn server(language: &str) -> Option<&'static str> {
     match language {
+        "C" => Some("clangd"),
         "Python" => Some("ty"),
         "Rust" => Some("rust_analyzer"),
         _ => None,
@@ -134,11 +136,26 @@ impl Client {
     fn start(app: &App, key: &'static str) -> io::Result<Self> {
         let root = &app.tree.root;
         let settings = &app.settings;
-        let bin = settings.executable(key);
+        let bin = if key == "clangd" {
+            settings.tool(key).unwrap_or("clangd").into()
+        } else {
+            settings.executable(key)
+        };
         let mut cmd = Command::new(&bin);
         let lsp = settings.section("lsp");
         let mut config = lsp[key]["settings"].clone();
-        let name = if key == "ty" {
+        let name = if key == "clangd" {
+            cmd.args(
+                lsp[key]["args"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str),
+            );
+            // Headers without a compilation database should also use the C driver.
+            config = json!({"fallbackFlags": ["-xc"]});
+            "clangd"
+        } else if key == "ty" {
             cmd.arg("server").envs(settings.python_env(root)?);
             let python = settings.python(root);
             let sources = settings.sources(root);
@@ -163,10 +180,10 @@ impl Client {
             "rust-analyzer"
         };
         let mut job = Job::spawn(&mut cmd, Kind::LanguageServer, root).map_err(|e| {
-            let hint = if key == "ty" {
-                "ide --install-ty"
-            } else {
-                "rustup component add rust-analyzer"
+            let hint = match key {
+                "ty" => "ide --install-ty",
+                "clangd" => "установите Xcode Command Line Tools",
+                _ => "rustup component add rust-analyzer",
             };
             io::Error::other(format!("{} · {hint} или tools.{key} · {e}", bin.display()))
         })?;
@@ -382,10 +399,10 @@ impl Client {
                 self.notify("initialized", json!({}))?;
                 self.ready = Some(
                     Instant::now()
-                        + if self.key == "ty" {
-                            Duration::ZERO
-                        } else {
+                        + if self.key == "rust_analyzer" {
                             Duration::from_secs(5)
+                        } else {
+                            Duration::ZERO
                         },
                 );
             } else if pending
@@ -507,6 +524,7 @@ impl Slot {
 
 impl Manager {
     pub fn retry(&mut self) {
+        self.clangd.error = None;
         self.rust.error = None;
         self.python.error = None;
     }
@@ -542,14 +560,18 @@ impl App {
             return "LSP выключен".into();
         }
         format!(
-            "{} · {}",
+            "{} · {} · {}",
             self.lsp.rust.status("rust-analyzer"),
-            self.lsp.python.status("ty")
+            self.lsp.python.status("ty"),
+            self.lsp.clangd.status("clangd")
         )
     }
 
-    pub fn reset_servers(&mut self, rust: bool, python: bool) {
+    pub fn reset_servers(&mut self, rust: bool, python: bool, c: bool) {
         self.lsp.cancel();
+        if c {
+            self.lsp.clangd = Slot::default();
+        }
         if rust {
             self.lsp.rust = Slot::default();
         }
@@ -557,11 +579,11 @@ impl App {
             self.lsp.python = Slot::default();
         }
         for b in &mut self.tabs {
-            b.diagnostics.retain(|d| {
-                !matches!(
-                    (d.source, rust, python),
-                    ("ty", _, true) | ("rust-analyzer", true, _)
-                )
+            b.diagnostics.retain(|d| match d.source {
+                "ty" => !python,
+                "rust-analyzer" => !rust,
+                "clangd" => !c,
+                _ => true,
             });
         }
         self.completion = None;
@@ -572,15 +594,15 @@ impl App {
             return Ok(());
         };
         let key =
-            server(b.lang()).ok_or_else(|| io::Error::other("gd доступен для Python и Rust"))?;
+            server(b.lang()).ok_or_else(|| io::Error::other("gd доступен для C, Python и Rust"))?;
         let config = &self.settings.0["lsp"];
         if config["enabled"] == false || config[key]["enabled"] == false {
             return Err(io::Error::other("LSP выключен · :settings"));
         }
-        let slot = if key == "ty" {
-            &self.lsp.python
-        } else {
-            &self.lsp.rust
+        let slot = match key {
+            "ty" => &self.lsp.python,
+            "clangd" => &self.lsp.clangd,
+            _ => &self.lsp.rust,
         };
         if let Some(e) = &slot.error {
             return Err(io::Error::other(e.clone()));
@@ -618,6 +640,7 @@ impl App {
             }
         }
         for (key, slot) in [
+            ("clangd", &mut manager.clangd),
             ("ty", &mut manager.python),
             ("rust_analyzer", &mut manager.rust),
         ] {

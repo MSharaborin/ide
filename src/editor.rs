@@ -796,7 +796,7 @@ impl Buffer {
     pub fn toggle_comment(&mut self) -> io::Result<()> {
         let (marker, prefix) = match self.lang() {
             "Python" | "TOML" | "YAML" | "Dockerfile" | "Docker Compose" => ("#", "# "),
-            "Rust" | "MongoDB" => ("//", "// "),
+            "Rust" | "C" | "MongoDB" => ("//", "// "),
             "SQL" | "PostgreSQL" => ("--", "-- "),
             _ => {
                 return Err(io::Error::other(
@@ -1045,6 +1045,7 @@ impl Buffer {
     pub fn lang(&self) -> &'static str {
         match self.path.extension().and_then(|s| s.to_str()) {
             Some("rs") => "Rust",
+            Some("c" | "h") => "C",
             Some("py" | "pyw" | "pyi") => "Python",
             Some("toml") => "TOML",
             Some(ext) if ext.eq_ignore_ascii_case("yml") || ext.eq_ignore_ascii_case("yaml") => {

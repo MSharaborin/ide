@@ -117,12 +117,15 @@ impl App {
         Ok(())
     }
     fn command(&mut self, s: &str) -> io::Result<()> {
+        if s == "fmt" {
+            return self.format_c();
+        }
         if s == "docker" {
             return self.open_docker();
         }
         if matches!(s, "lsp" | "lsp-restart") {
             if s == "lsp-restart" {
-                self.reset_servers(true, true);
+                self.reset_servers(true, true, true);
                 self.message = "Перезапуск LSP".into();
             } else {
                 self.message = self.language_status();
@@ -1246,7 +1249,8 @@ impl App {
         let check_path = self.insert && (manual || matches!(key, Ch(_) | Back | Paste(_)));
         let suggest = self.insert
             && (manual || key == Back || matches!(key, Ch(c) if c.is_alphanumeric() || c == '_'));
-        let member = self.insert && matches!(key, Ch('.' | ':'));
+        let member =
+            self.insert && (matches!(key, Ch('.' | ':')) || (b.lang() == "C" && key == Ch('>')));
         match key {
             Left => b.x = b.x.saturating_sub(1),
             Right => b.x = (b.x + 1).min(b.len()),
@@ -1310,7 +1314,7 @@ impl App {
             self.completion = completion::Completion::files(b, path);
         } else if suggest || member {
             self.lsp.complete(b, &self.settings, manual, backwards);
-            if suggest || b.lang() == "Rust" {
+            if suggest || matches!(b.lang(), "Rust" | "C") {
                 self.completion =
                     completion::Completion::refresh(b, manual, self.completion.take(), auto_pairs);
             }

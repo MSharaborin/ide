@@ -2297,7 +2297,7 @@ fn language_diagnostics_are_independent_and_follow_unicode_edits() {
     app.handle(Key::Ch('[')).unwrap();
     app.handle(Key::Ch('d')).unwrap();
     assert_eq!((app.tabs[0].y, app.tabs[0].x), (1, 2));
-    app.reset_servers(false, true);
+    app.reset_servers(false, true, false);
     assert!(app.tabs[0].row_diagnostics(0).is_empty());
     assert_eq!(app.tabs[0].row_diagnostics(1).len(), 1);
     app.tabs[0].insert("test");
