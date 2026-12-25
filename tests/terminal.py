@@ -139,7 +139,7 @@ def test(root, what):
         (root/'src/actions.rs').write_text('pub fn hello() {}\n')
     if what == 'git-preview':
         subprocess.run(['git', 'init', '-q', '-b', 'feature/界-status', root], check=True)
-    if what in ('git-operations', 'git-compare', 'git-branches'):
+    if what in ('git-operations', 'git-compare', 'git-branches', 'git-blame'):
         def history_git(*args):
             return subprocess.check_output(['git', *args], cwd=root, text=True).strip()
         history_git('init', '-q', '-b', 'main')
@@ -157,6 +157,14 @@ def test(root, what):
         history_git('switch', '-q', 'main')
         conflict.write_text('local text\n')
         history_git('commit', '-qam', 'local change')
+        if what == 'git-blame':
+            conflict.write_text('local text\nadded by second author\n')
+            (root/'another.txt').write_text('different file\n')
+            history_git('add', '.')
+            history_git('commit', '-qm', 'second change', '--author=Анна <anna@example.invalid>')
+            history_git('update-ref', 'refs/remotes/origin/release', 'HEAD')
+            history_git('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/release')
+            short = history_git('rev-parse', 'HEAD')[:8]
         if what == 'git-branches':
             history_git('init', '--bare', '-q', '-b', 'main', '../central.git')
             history_git('push', '-q', '../central.git', 'main', 'feature/test:refs/heads/feature/remote')
@@ -939,11 +947,26 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
                 s.wait('def answer():')
                 s.send('\x0f')
                 s.wait('3:9')
+                s.wait('Ctrl+O назад (0) · Ctrl+I/Ctrl+L вперёд (1)')
+                s.send('\x1b[105;5u')  # Ctrl+I, distinct from Tab with CSI u
+                s.wait('def answer():')
+                s.wait('Ctrl+O назад (1) · Ctrl+I/Ctrl+L вперёд (0)')
+                s.send('\x0f\x0c')  # Ctrl+O then Ctrl+L in a legacy terminal
+                s.wait('def answer():')
+                s.send('\x0f')
+                s.wait('3:9')
                 s.send('\x1b[<16;59;5M')
                 s.wait('Определение · Ctrl+O назад', 26)
                 s.wait('def extra():')
+                s.wait('вперёд (0)')
+                s.send('\x0f\x1b[27;5;105~')
+                s.wait('def extra():')
                 s.send(' ffmain.rs\rj' + 'l'*21 + 'gd')
                 s.wait('Определение · Ctrl+O назад', 26)
+                s.wait('pub fn hello()')
+                s.send('\x0f')
+                s.wait('2:22')
+                s.send('\x0c')
                 s.wait('pub fn hello()')
             else:
                 s.send(' rr')
@@ -1008,6 +1031,17 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
             s.send('N')
             s.wait('61:1')
             assert b'\x1b[19;40H\x1b[?25h' in s.screen
+            s.send(' ffdemo.py\r')
+            s.wait('demo.py ×')
+            s.send('\x1b[<0;41;3M\x1b[<0;41;3m' * 2)
+            s.wait('VISUAL')
+            s.send('\x1b[102;6u')  # Ctrl+Shift+F
+            s.wait('Файл [2]  number')
+            s.send('\t')
+            s.wait('Проект [4]  number')
+            s.wait('src/main.rs:2:6')
+            s.send('\r')
+            s.wait('NORMAL')
         elif what == 'explorer-search':
             for name in ['src/один', 'src/два', 'target']:
                 folder = root/name
@@ -2057,6 +2091,9 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
             s.send('\x1b')
             s.send(' ffdemo\r')
             s.send('i# Привет\r\x1bu\x12 w')
+            assert (root/'demo.py').read_text().startswith('# Привет\n# number')
+            # Undo the automatic comment continuation and split literally with Shift+Enter.
+            s.send('ui\x1b[13;2u\x1bu\x12 w')
             assert (root/'demo.py').read_text().startswith('# Привет\nnumber')
             s.send('/result\r')
             s.wait('3:1')
@@ -2065,7 +2102,11 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
             s.send('n')
             s.send('u')
             s.send(' h')
-            s.wait('НАВИГАЦИЯ')
+            s.wait('Первые шаги')
+            s.send('/НАВИГАЦИЯ\r')
+            s.wait('НАВИГАЦИЯ · Проекты и дерево файлов')
+            s.send('/Ctrl+I / Ctrl+L\r')
+            s.wait('Шаг вперёд в NORMAL')
             s.send('\x1b')
         elif what == 'git-commit':
             s.send(' ffdemo.py\r gc')
@@ -2216,6 +2257,74 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
             s.send('\x1b')
             assert history_git('branch', '--show-current') == 'main'
             assert not history_git('status', '--porcelain')
+        elif what == 'git-blame':
+            def footer_row(n):
+                parts = re.findall(rb'\x1b\[' + str(n).encode() + rb';\d+H([^\x1b]*(?:\x1b\[[\d;]*m[^\x1b]*)*)', s.screen)
+                return ESC.sub(b'', b''.join(parts)).decode(errors='replace').strip()
+
+            s.send(' ffmessage.txt\r')
+            s.wait('local text')
+            s.wait('local change')
+            assert 'NORMAL' in footer_row(34) and 'src/message.txt' in footer_row(34)
+            assert 'Test' in footer_row(35) and 'local change' in footer_row(35)
+            assert 'по словам' in footer_row(36)
+            assert 'Анна' not in s.read(.03)
+            s.send('j')
+            s.wait('second change')
+            assert 'Анна' in footer_row(35) and short in footer_row(35)
+            assert re.search(r'\d{2}\.\d{2}\.\d{4}', footer_row(35))
+            s.send('\x1b[<0;10;35M\x1b[<0;10;35m')
+            s.wait('Коммит · ' + short)
+            s.send('qk')
+            s.wait('local change')
+            s.send(' gb')
+            s.wait('Анна')
+            screen = s.read(.05)
+            assert screen.index('Test') < screen.index('local text') < screen.index('Анна') < screen.index('added by second author')
+            assert short in screen
+            assert json.loads(settings.read_text())['git_blame']['enabled']
+            s.send('j gB')
+            s.wait('Коммит · ' + short)
+            s.wait('Ветки с коммитом (2)')
+            s.wait('second change')
+            s.wait('▸ M  src/message.txt')
+            s.wait('A  another.txt')
+            s.send('borigin/')
+            s.wait('Ветки с коммитом  1/2')
+            s.wait('↗ origin/release')
+            assert 'origin/HEAD' not in s.read(.02)
+            s.send('\x1b\r')
+            s.wait('После коммита')
+            s.wait('added by second author')
+            s.send('\x1bk\r')
+            s.wait('different file')
+            s.send('q')
+            s.wait('NORMAL')
+            s.wait('2:1')
+            s.send(' gb')
+            s.wait('Колонка авторов скрыта')
+            assert not json.loads(settings.read_text())['git_blame']['enabled']
+            s.wait('second change')
+            assert 'Анна' in footer_row(35)
+            assert 'Анна' not in footer_row(4)
+            config = json.loads(settings.read_text())
+            config['git_blame'].update(show_message=False, show_hash=False)
+            settings.write_text(json.dumps(config))
+            s.send(':reload\r')
+            s.wait('Анна')
+            assert 'Анна' in footer_row(35)
+            assert 'second change' not in footer_row(35) and short not in footer_row(35)
+            config['git_blame']['show_status_line'] = False
+            settings.write_text(json.dumps(config))
+            s.send(':reload\r')
+            s.wait('Настройки загружены')
+            assert 'NORMAL' in footer_row(35) and 'src/message.txt' in footer_row(35)
+            assert 'Анна' not in s.read(.03)
+            s.send(' gB')
+            s.wait('▸ M  src/message.txt')
+            s.send('\x1biNEW \x1b gB')
+            s.wait('Не закоммичено')
+            assert history_git('status', '--porcelain') == ''
         elif what == 'git-branches':
             s.send(' ffmessage.txt\r ggb')
             s.wait('Ветки  2/2')
@@ -2636,7 +2745,7 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
 
 if __name__ == '__main__':
     fonts = ['fonts'] if sys.platform == 'darwin' and not {'TMUX', 'STY'}.intersection(os.environ) else []
-    for what in (sys.argv[1:] or ['memory','shell','projects','sessions','project-search','text-search','explorer-search','file-copy','settings','ruler','indent-guides','wrap','paging','scrollbar','docker',*fonts,'resize','help','help-search','code-tools','rust-derive','yaml','docker-syntax','go-syntax','database','words','external-edit','editor-copy','shared-copy','drag-scroll','enter','line-edit','auto-pairs','completion','edit','mouse','tabs','tab-search','no-git','git-init','git-preview','git-review','git-operations','git-compare','git-branches','git-services','git-explorer','git-tree','git-commit','log-copy','python-project','python-dap','python-tty','python-steps','rust']):
+    for what in (sys.argv[1:] or ['memory','shell','projects','sessions','project-search','text-search','explorer-search','file-copy','settings','ruler','indent-guides','wrap','paging','scrollbar','docker',*fonts,'resize','help','help-search','code-tools','rust-derive','yaml','docker-syntax','go-syntax','database','words','external-edit','editor-copy','shared-copy','drag-scroll','enter','line-edit','auto-pairs','completion','edit','mouse','tabs','tab-search','no-git','git-init','git-preview','git-review','git-operations','git-compare','git-branches','git-blame','git-services','git-explorer','git-tree','git-commit','log-copy','python-project','python-dap','python-tty','python-steps','rust']):
         with tempfile.TemporaryDirectory() as d:
             project = Path(d) / 'project'
             project.mkdir()

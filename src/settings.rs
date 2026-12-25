@@ -21,6 +21,7 @@ static DEFAULTS: LazyLock<Value> = LazyLock::new(|| {
 });
 
 const COLOR_FIELDS: &[(&str, &str)] = &[
+    ("git_blame", "color"),
     ("git_colors", "staged"),
     ("git_colors", "unstaged"),
     ("git_colors", "untracked"),
@@ -116,6 +117,7 @@ impl Settings {
         for key in [
             "docker",
             "line_wrap",
+            "git_blame",
             "git_colors",
             "indent_guides",
             "scrollbar",
@@ -153,6 +155,12 @@ impl Settings {
             "line_wrap/docker",
             "line_wrap/markdown",
             "line_wrap/txt",
+            "git_blame/enabled",
+            "git_blame/show_status_line",
+            "git_blame/show_author",
+            "git_blame/show_date",
+            "git_blame/show_hash",
+            "git_blame/show_message",
             "indent_guides/enabled",
             "scrollbar/enabled",
             "scrollbar/show_changes",
@@ -317,6 +325,13 @@ impl Settings {
         {
             return Err(io::Error::other("settings.json · tab_size от 1 до 8"));
         }
+        if let Some(delay) = data.pointer("/git_blame/delay_ms")
+            && !matches!(delay.as_u64(), Some(0..=10000))
+        {
+            return Err(io::Error::other(
+                "settings.json · git_blame.delay_ms ожидает целое число от 0 до 10000",
+            ));
+        }
         if let Some(step) = data.pointer("/indent_guides/step")
             && !matches!(step.as_str(), Some("auto" | "tab_size"))
             && !matches!(step.as_u64(), Some(1..=8))
@@ -436,11 +451,15 @@ impl Settings {
         Some((size, self.color("indent_guides", "color")))
     }
 
+    pub fn blame_status_line(&self) -> bool {
+        self.0["git_blame"]["show_status_line"] != false
+    }
+
     pub fn highlight_git(&self) -> bool {
         self.0["highlight_git"] != false
     }
 
-    fn color(&self, section: &str, key: &str) -> Color {
+    pub(crate) fn color(&self, section: &str, key: &str) -> Color {
         Color::parse(&self.0[section][key])
             .or_else(|| Color::parse(&DEFAULTS[section][key]))
             .expect("valid default color")
@@ -541,6 +560,7 @@ impl App {
                 "line_wrap",
                 "ruff",
                 "tools",
+                "git_blame",
                 "git_colors",
                 "indent_guides",
                 "scrollbar",
@@ -878,6 +898,29 @@ mod tests {
             Value::Null,
         ] {
             assert!(Settings::parse(&json!({"max_line_length": value}).to_string()).is_err());
+        }
+    }
+
+    #[test]
+    fn git_blame_defaults_to_status_only_and_checks_customizations() {
+        let legacy = Settings::parse("{}").unwrap().section("git_blame");
+        assert_eq!(legacy["enabled"], false);
+        assert_eq!(legacy["show_status_line"], true);
+        assert_eq!(legacy["delay_ms"], 400);
+        let partial = Settings::parse(r#"{"git_blame":{"enabled":true,"show_date":false}}"#)
+            .unwrap()
+            .section("git_blame");
+        assert_eq!(partial["enabled"], true);
+        assert_eq!(partial["show_date"], false);
+        assert_eq!(partial["show_author"], true);
+        for value in [
+            json!(false),
+            json!({"show_hash":0}),
+            json!({"show_status_line":"true"}),
+            json!({"delay_ms":10001}),
+            json!({"enabled":"yes"}),
+        ] {
+            assert!(Settings::parse(&json!({"git_blame":value}).to_string()).is_err());
         }
     }
 

@@ -3,10 +3,39 @@ use super::*;
 use serde_json::Value;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 
-pub struct Position {
+#[derive(Clone)]
+struct Position {
     path: PathBuf,
     row: usize,
     col: usize,
+}
+
+#[derive(Default)]
+pub struct History {
+    back: Vec<Position>,
+    forward: Vec<Position>,
+}
+
+impl History {
+    pub fn hint(&self) -> String {
+        format!(
+            "Ctrl+O назад ({}) · Ctrl+I/Ctrl+L вперёд ({})",
+            self.back.len(),
+            self.forward.len()
+        )
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.back.is_empty() && self.forward.is_empty()
+    }
+
+    fn record(&mut self, from: Position) {
+        self.forward.clear();
+        self.back.push(from);
+        if self.back.len() > 100 {
+            self.back.remove(0);
+        }
+    }
 }
 
 impl Position {
@@ -95,23 +124,44 @@ impl App {
             .map_or(0, |line| column(line, target.col));
         b.go(target.row, col);
         self.center_editor_cursor();
-        self.jumps.push(from);
-        if self.jumps.len() > 100 {
-            self.jumps.remove(0);
-        }
-        self.message = "Определение · Ctrl+O назад".into();
+        self.jumps.record(from);
+        self.message = format!("Определение · {}", self.jumps.hint());
         self.tree.reveal(&target.path)?;
         Ok(())
     }
 
-    pub fn jump_back(&mut self) -> io::Result<()> {
-        let pos = self
-            .jumps
-            .pop()
-            .ok_or_else(|| io::Error::other("История переходов пуста"))?;
+    pub fn jump_history(&mut self, forward: bool) -> io::Result<()> {
+        let Some(current) = self.tabs.get(self.tab) else {
+            return Ok(());
+        };
+        let target = if forward {
+            self.jumps.forward.last()
+        } else {
+            self.jumps.back.last()
+        };
+        let Some(pos) = target.cloned() else {
+            let message = if self.jumps.is_empty() {
+                "История переходов пуста"
+            } else if forward {
+                "Нет переходов вперёд · Ctrl+O назад"
+            } else {
+                "Нет переходов назад · Ctrl+I/Ctrl+L вперёд"
+            };
+            return Err(io::Error::other(message));
+        };
+        let from = Position::current(current);
+        // Keep both stacks intact if a closed file cannot be reopened.
         self.open(&pos.path)?;
         self.tabs[self.tab].go(pos.row, pos.col);
         self.center_editor_cursor();
+        if forward {
+            self.jumps.forward.pop();
+            self.jumps.back.push(from);
+        } else {
+            self.jumps.back.pop();
+            self.jumps.forward.push(from);
+        }
+        self.message = self.jumps.hint();
         self.tree.reveal(&pos.path)
     }
 }

@@ -77,6 +77,9 @@ impl App {
         // A pending Git read must not reopen a tab we just closed.
         self.restoring = Default::default();
         let job = self.git.job.as_ref().map(|j| j.kind);
+        if self.view != View::Commit {
+            self.blame.card = None;
+        }
         if self.view != View::Diff {
             self.git.diff = None;
             self.git.pending = None;
@@ -303,6 +306,7 @@ impl App {
                 | Ask::Repositories(_)
                 | Ask::GitTarget(..)
                 | Ask::Branches(_)
+                | Ask::CommitBranches
         ) {
             let (left, width, first, rows) = p.picker_layout(self);
             let explorer = matches!(p.ask, Ask::Explorer);
@@ -327,7 +331,10 @@ impl App {
                     self.prompt = Some(p);
                     return Ok(());
                 };
-                if let Ask::Branches(branches) = &p.ask {
+                if matches!(p.ask, Ask::CommitBranches) {
+                    // This is a read-only list, never a request to switch branches.
+                    self.message = name.clone();
+                } else if let Ask::Branches(branches) = &p.ask {
                     self.git_action(branches[index].switch_action(branches)?)?;
                 } else if let Ask::GitTarget(target, names) = &p.ask {
                     self.select_git_target(*target, &names[index])?;
@@ -680,6 +687,10 @@ impl App {
             " do" => self.debug_step("stepOut")?,
             " dl" => self.debug_step("live")?,
             " gg" => self.git_action(Action::Status)?,
+            " gb" if self.view == View::File => self.toggle_blame()?,
+            " gB" if self.view == View::File && self.focus == Focus::Editor => {
+                self.line_commit()?
+            }
             " gd" => self.git_targets(Target::Compare)?,
             " gx" => self.compare(None, false)?,
             " gm" => self.git_targets(Target::Merge)?,
@@ -771,6 +782,7 @@ impl App {
     }
 
     pub fn handle(&mut self, key: Key) -> io::Result<()> {
+        self.blame.cancel_request();
         if !matches!(key, Mouse(_, _, 32)) {
             self.drag_scroll = None;
         }
@@ -795,12 +807,12 @@ impl App {
         {
             let (side, bottom) = self.layout();
             let (w, h) = self.size;
+            let code = self.code_start(side);
             if w >= 48
                 && h >= 12
                 && self.view == View::File
                 && let Some(b) = self.tabs.get_mut(self.tab)
             {
-                let code = side + ui::gutter_width(b.lines.len());
                 let columns = (b.wrap.width == 0).then_some(code..w);
                 let (dx, dy) = drag_scroll::motion(&mut self.drag_scroll, &key, 2..bottom, columns);
                 let top = b.screen_top();
@@ -964,6 +976,12 @@ impl App {
                 Ch('i') if b.anchor.is_some() => {
                     self.prefix.push('i');
                     return Ok(());
+                }
+                Ctrl('f') if b.anchor.is_some() && b.selected_rows().count() == 1 => {
+                    let (editor::Register::Text(text) | editor::Register::Lines(text)) =
+                        b.selected_register();
+                    self.begin_search(false);
+                    return self.search_key(Paste(text));
                 }
                 Ch('y') | Ctrl('c') if b.anchor.is_some() => {
                     let register = b.take_selection(false);
@@ -1160,7 +1178,9 @@ impl App {
         match self.focus {
             Focus::Tree => self.tree_key(key)?,
             Focus::Editor if self.view != View::File => self.review_key(key)?,
-            Focus::Editor if !self.insert && key == Ctrl('o') => self.jump_back()?,
+            Focus::Editor if !self.insert && matches!(key, Ctrl('o' | 'i' | 'l')) => {
+                self.jump_history(key != Ctrl('o'))?
+            }
             Focus::Editor => self.edit(key),
             Focus::Panel => self.panel_key(key)?,
         }

@@ -240,6 +240,7 @@ impl App {
                             self.git.start(Action::Status)?
                         }
                         Kind::Git | Kind::Commit | Kind::Fetch => {
+                            self.blame.invalidate();
                             if let Some(sync) = &mut self.git.sync {
                                 sync.exit = Some(code);
                             }
@@ -573,6 +574,7 @@ impl App {
         changed |= self.poll_docker();
         changed |= self.poll_open_files();
         changed |= self.poll_git()?;
+        changed |= self.poll_blame()?;
         changed |= self.poll_repositories();
         changed |= self.poll_search()?;
         changed |= self.poll_languages();

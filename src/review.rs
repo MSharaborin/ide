@@ -8,6 +8,7 @@ pub enum View {
     Diff,
     History,
     Compare,
+    Commit,
 }
 
 pub struct Commit {
@@ -126,6 +127,9 @@ impl App {
         if let Some(d) = &self.git.diff {
             labels.push(format!("Diff · {}", name(&d.source.path)));
         }
+        if let Some(c) = &self.blame.card {
+            labels.push(format!("Коммит · {}", &c.id[..8]));
+        }
         labels
     }
 
@@ -147,40 +151,34 @@ impl App {
         self.prompt.as_mut().unwrap().index = self.view_index();
     }
 
+    fn reviews(&self) -> impl Iterator<Item = View> + use<> {
+        [
+            self.git.history.as_ref().map(|_| View::History),
+            self.git.compare.as_ref().map(|_| View::Compare),
+            self.git.diff.as_ref().map(|_| View::Diff),
+            self.blame.card.as_ref().map(|_| View::Commit),
+        ]
+        .into_iter()
+        .flatten()
+    }
     pub fn view_index(&self) -> usize {
-        match self.view {
-            View::File => self.tab,
-            View::History => self.tabs.len(),
-            View::Compare => self.tabs.len() + usize::from(self.git.history.is_some()),
-            View::Diff => {
-                self.tabs.len()
-                    + usize::from(self.git.history.is_some())
-                    + usize::from(self.git.compare.is_some())
-            }
-        }
+        self.reviews()
+            .position(|v| v == self.view)
+            .map_or(self.tab, |i| self.tabs.len() + i)
     }
     pub fn select_view(&mut self, i: usize) {
         self.view = if i < self.tabs.len() {
             self.tab = i;
             View::File
-        } else if i == self.tabs.len() && self.git.history.is_some() {
-            View::History
-        } else if i == self.tabs.len() + usize::from(self.git.history.is_some())
-            && self.git.compare.is_some()
-        {
-            View::Compare
-        } else if self.git.diff.is_some() {
-            View::Diff
         } else {
-            View::File
+            self.reviews()
+                .nth(i - self.tabs.len())
+                .unwrap_or(View::File)
         };
         self.editor_focus()
     }
     pub fn cycle_view(&mut self, back: bool) {
-        let n = self.tabs.len()
-            + usize::from(self.git.history.is_some())
-            + usize::from(self.git.compare.is_some())
-            + usize::from(self.git.diff.is_some());
+        let n = self.tabs.len() + self.reviews().count();
         if n > 0 {
             self.select_view((self.view_index() + if back { n - 1 } else { 1 }) % n)
         }
@@ -202,6 +200,15 @@ impl App {
         self.open(&path)
     }
     pub fn close_review(&mut self) {
+        if self.view == View::Commit {
+            if let Some(c) = self.blame.card.take()
+                && let Some(i) = self.tabs.iter().position(|b| b.path == c.origin)
+            {
+                self.tab = i;
+            }
+            self.show_review(View::File);
+            return;
+        }
         let mut return_to_history = false;
         if self.view == View::Diff {
             if let Some(d) = self.git.diff.take() {
@@ -254,11 +261,21 @@ impl App {
         self.git.refresh_diff = true;
         Ok(())
     }
-    fn diff_key(&mut self, key: Key, height: usize) -> io::Result<()> {
+    pub fn active_diff(&self) -> Option<&diff::Diff> {
+        match self.view {
+            View::Commit => self.blame.card.as_ref()?.diff.as_ref(),
+            View::Diff => self.git.diff.as_ref(),
+            _ => None,
+        }
+    }
+    pub(crate) fn diff_key(&mut self, key: Key, height: usize) -> io::Result<()> {
         use Key::*;
-        let Some(d) = self.git.diff.as_mut() else {
-            return Ok(());
+        let diff = if self.view == View::Commit {
+            self.blame.card.as_mut().and_then(|c| c.diff.as_mut())
+        } else {
+            self.git.diff.as_mut()
         };
+        let Some(d) = diff else { return Ok(()) };
         if let Mouse(_, y, 0) = key
             && y >= 3
         {
@@ -293,7 +310,7 @@ impl App {
                     self.merge_comparison(&name)?;
                 }
             }
-            Ch('o') => {
+            Ch('o') if self.view != View::Commit => {
                 let path = d.source.path.clone();
                 self.edit_git_file(path)?;
             }
@@ -321,7 +338,7 @@ impl App {
                 };
                 self.ask(Ask::Discard, &label, vec![])
             }
-            Ch('r') => self.refresh_diff()?,
+            Ch('r') if self.view != View::Commit => self.refresh_diff()?,
             Ch('[' | 'p') => d.select(d.current.saturating_sub(1)),
             Ch(']' | 'n') => d.select(d.current + 1),
             Right | Ch('l') => d.horizontal += 8,
@@ -456,6 +473,7 @@ impl App {
             }
             (View::Compare, key) => self.comparison_key(key, height)?,
             (View::History, key) => self.history_key(key, height)?,
+            (View::Commit, key) => self.card_key(key)?,
             (View::Diff, key) => self.diff_key(key, height)?,
             _ => (),
         }

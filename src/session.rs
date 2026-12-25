@@ -210,7 +210,7 @@ impl App {
                 json!({"path": source.path.to_str(), "version": version, "hunk": hunk})
             });
         let view = match self.restoring.active.unwrap_or(self.view) {
-            View::File => "file",
+            View::File | View::Commit => "file",
             View::History => "history",
             View::Compare => "compare",
             View::Diff => "diff",

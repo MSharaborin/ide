@@ -133,7 +133,8 @@ impl App {
         }
         let header = (panel == Panel::Git && !self.git.branch.is_empty()) || panel == Panel::Docker;
         let first_y = self.layout().1 + 1 + usize::from(header);
-        let height = h - 2 - first_y;
+        let bottom = self.status_row();
+        let height = bottom - first_y;
         let left = match panel {
             Panel::Output => 1,
             Panel::Debug if !self.debug.paused => 1,
@@ -149,7 +150,7 @@ impl App {
         };
         // While selecting, wheel events belong to the log, even over the Git tree.
         let horizontal = (log.wrap.width == 0).then_some(left..w);
-        let (dx, dy) = drag_scroll::motion(&mut self.drag_scroll, key, first_y..h - 2, horizontal);
+        let (dx, dy) = drag_scroll::motion(&mut self.drag_scroll, key, first_y..bottom, horizontal);
         let old = (log.output.left, log.scroll);
         log.scroll = log
             .scroll
@@ -197,7 +198,7 @@ impl App {
             }
             return Ok(true);
         }
-        if (first_y..h - 2).contains(&y) && x >= left && row < log.screen_len() {
+        if (first_y..bottom).contains(&y) && x >= left && row < log.screen_len() {
             if interactive {
                 log.output.click(point);
             }

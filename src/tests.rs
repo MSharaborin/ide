@@ -8,6 +8,7 @@ use std::{
 };
 use tempfile::tempdir;
 
+mod git_blame;
 mod git_operations;
 
 #[test]
@@ -270,7 +271,7 @@ fn project_editor_validates_before_saving_and_keeps_unsaved_changes() {
 
 fn drain(a: &mut App) {
     let start = Instant::now();
-    while a.git.job.is_some() || a.job.is_some() {
+    while a.git.job.is_some() || a.job.is_some() || a.blame.running() {
         assert!(start.elapsed() < Duration::from_secs(12), "job timeout");
         a.tick().unwrap();
         thread::sleep(Duration::from_millis(5));
@@ -719,6 +720,60 @@ fn incremental_stdout() {
 }
 
 #[test]
+fn ctrl_f_searches_selected_text_and_tab_reuses_it_in_the_project() {
+    use Key::*;
+    let dir = tempdir().unwrap();
+    let mut app = App::new(dir.path().into()).unwrap();
+    let path = dir.path().join("first.txt");
+    let other = dir.path().join("other.txt");
+    fs::write(&path, "ёж+1 ёж+1\nёж1").unwrap();
+    fs::write(&other, "ёж+1").unwrap();
+    app.open(&other).unwrap();
+    app.open(&path).unwrap();
+
+    // Select backwards, including the literal '+' and both endpoints.
+    for key in [Ch('l'), Ch('l'), Ch('l'), Ch('v'), Ch('0'), Ctrl('f')] {
+        app.handle(key).unwrap();
+    }
+    let search = app.search.as_ref().unwrap();
+    assert_eq!(search.text, "ёж+1");
+    assert!(!search.project);
+    assert_eq!(search.hits.len(), 2);
+    assert_eq!(search.hits[1].col, 5);
+    app.handle(Tab).unwrap();
+    let search = app.search.as_ref().unwrap();
+    assert!(search.project);
+    assert_eq!(search.text, "ёж+1");
+    assert_eq!(search.hits.len(), 3);
+    app.handle(Enter).unwrap();
+    assert_eq!(app.tabs[app.tab].path, other);
+    assert!(app.tabs[1].anchor.is_none());
+    app.handle(Ctrl('f')).unwrap();
+    assert!(app.search.as_ref().unwrap().text.is_empty());
+}
+
+#[test]
+fn ctrl_f_searches_the_visual_word_and_allows_editing_the_query() {
+    use Key::*;
+    let dir = tempdir().unwrap();
+    let mut app = App::new(dir.path().into()).unwrap();
+    let path = dir.path().join("demo.py");
+    fs::write(&path, "cache_hit()").unwrap();
+    app.open(&path).unwrap();
+    for key in [Ch('v'), Ch('i'), Ch('w'), Ctrl('f')] {
+        app.handle(key).unwrap();
+    }
+    let search = app.search.as_ref().unwrap();
+    assert_eq!(search.text, "cache_hit");
+    assert_eq!(search.hits.len(), 1);
+    app.handle(Ch('(')).unwrap();
+    assert_eq!(app.search.as_ref().unwrap().text, "cache_hit(");
+    app.handle(Esc).unwrap();
+    assert_eq!(app.tabs[0].line(), "cache_hit()");
+    assert!(!app.tabs[0].dirty());
+}
+
+#[test]
 fn literal_file_search_wraps_in_both_directions() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("тест.py");
@@ -794,7 +849,9 @@ fn definition_centers_in_the_same_file_with_output_open() {
     app.handle(Key::Ctrl('o')).unwrap();
     let b = &app.tabs[0];
     assert_eq!((b.y, b.x, b.top), (0, 12, 0));
-    app.tabs[0].go(60, 3);
+    app.handle(Key::Ctrl('i')).unwrap();
+    let b = &app.tabs[0];
+    assert_eq!((b.y, b.x, b.top), (60, 3, 52));
     app.follow_definition(&json!({
         "uri": definition::uri(&path),
         "range": {"start": {"line": 0, "character": 3}}
@@ -804,6 +861,82 @@ fn definition_centers_in_the_same_file_with_output_open() {
     app.handle(Key::Ctrl('o')).unwrap();
     let b = &app.tabs[0];
     assert_eq!((b.y, b.x, b.top), (60, 3, 47));
+}
+
+#[test]
+fn definition_history_moves_both_ways_and_branches_only_on_success() {
+    let dir = tempdir().unwrap();
+    let paths = ["start.rs", "next.rs", "end.rs"].map(|p| dir.path().join(p));
+    for path in &paths {
+        fs::write(path, "fn test() {}\n🐍abc\n").unwrap();
+    }
+    let mut a = App::new(dir.path().into()).unwrap();
+    let at = |a: &App| {
+        let b = &a.tabs[a.tab];
+        (b.path.clone(), b.y, b.x)
+    };
+    let target = |n: usize| {
+        json!({
+            "uri": definition::uri(&paths[n]),
+            "range": {"start":{"line":1, "character":3}}
+        })
+    };
+    a.open(&paths[0]).unwrap();
+    a.tabs[0].go(0, 4);
+    a.follow_definition(&target(1)).unwrap();
+    a.tabs[1].go(0, 7);
+    a.follow_definition(&target(2)).unwrap();
+    assert_eq!(at(&a), (paths[2].clone(), 1, 2));
+    a.handle(Key::Ctrl('o')).unwrap();
+    assert_eq!(at(&a), (paths[1].clone(), 0, 7));
+    a.handle(Key::Ctrl('o')).unwrap();
+    assert_eq!(at(&a), (paths[0].clone(), 0, 4));
+    assert!(a.handle(Key::Ctrl('o')).is_err());
+    a.handle(Key::Ctrl('i')).unwrap();
+    assert_eq!(at(&a), (paths[1].clone(), 0, 7));
+    assert!(a.follow_definition(&json!([])).is_err());
+    a.handle(Key::Ctrl('l')).unwrap();
+    assert_eq!(at(&a), (paths[2].clone(), 1, 2));
+    a.handle(Key::Ctrl('o')).unwrap();
+    a.follow_definition(&target(0)).unwrap();
+    assert!(a.handle(Key::Ctrl('i')).is_err());
+    assert_eq!(at(&a), (paths[0].clone(), 1, 2));
+    a.handle(Key::Ctrl('o')).unwrap();
+    assert_eq!(at(&a), (paths[1].clone(), 0, 7));
+    a.handle(Key::Tab).unwrap();
+    assert!(a.tabs[1].dirty());
+    a.handle(Key::Ch('i')).unwrap();
+    a.handle(Key::Ctrl('l')).unwrap();
+    assert_eq!(a.tab, 1);
+    a.handle(Key::Esc).unwrap();
+    a.handle(Key::Ctrl('l')).unwrap();
+    assert_eq!(at(&a), (paths[0].clone(), 1, 2));
+}
+
+#[test]
+fn definition_history_can_reopen_a_closed_tab_and_retry_an_unavailable_file() {
+    let dir = tempdir().unwrap();
+    let source = dir.path().join("caller.py");
+    let target = dir.path().join("lib.py");
+    fs::write(&source, "result = f()").unwrap();
+    fs::write(&target, "def f(): pass").unwrap();
+    let mut a = App::new(dir.path().into()).unwrap();
+    a.open(&source).unwrap();
+    a.follow_definition(&json!({
+        "uri": definition::uri(&target), "range":{"start":{"line":0,"character":4}}
+    }))
+    .unwrap();
+    a.handle(Key::Ctrl('o')).unwrap();
+    a.select_view(1);
+    a.close(false, false);
+    assert_eq!(a.tabs.len(), 1);
+    fs::remove_file(&target).unwrap();
+    assert!(a.handle(Key::Ctrl('i')).is_err());
+    assert_eq!(a.tabs[a.tab].path, source);
+    fs::write(&target, "def f(): pass").unwrap();
+    a.handle(Key::Ctrl('i')).unwrap();
+    assert_eq!(a.tabs[a.tab].path, target);
+    assert_eq!(a.tabs[a.tab].x, 4);
 }
 
 #[test]
@@ -1194,6 +1327,27 @@ fn rust_format_colors_named_captures_and_preserves_every_character() {
         ("// {comment}", DIM),
     ] {
         assert!(spans.contains(&pair), "{pair:?} in {spans:?}");
+    }
+}
+
+#[test]
+fn python_string_color_is_consistent_in_conditions_and_calls() {
+    use syntax::{CYAN, GREEN};
+    let mut python = syntax::python::Python::default();
+    for (line, literal, color) in [
+        (r#"if mode == "none":"#, r#""none""#, GREEN),
+        (
+            r#"    self._log_graph_response(graph, "cache_hit", points)"#,
+            r#""cache_hit""#,
+            GREEN,
+        ),
+        ("elif mode == 'cache_hit' :", "'cache_hit'", GREEN),
+        (r#"    labels = {"none": "cache_hit"}"#, r#""none""#, CYAN),
+        (r#"    log(f"{'none':>5}")"#, "'none'", GREEN),
+    ] {
+        let mut spans = Vec::new();
+        python.spans(line, |s, c| spans.push((s, c)));
+        assert!(spans.contains(&(literal, color)), "{spans:?}");
     }
 }
 
@@ -2043,8 +2197,17 @@ fn keep_current_tab_protects_edits_and_never_exits() {
 #[test]
 fn keep_current_tab_includes_git_views() {
     let (_temp, mut a, path, _) = review_fixture();
-    for view in [View::Diff, View::History, View::Compare, View::File] {
+    for view in [
+        View::Diff,
+        View::History,
+        View::Compare,
+        View::Commit,
+        View::File,
+    ] {
         a.open(&path).unwrap();
+        a.line_commit().unwrap();
+        drain(&mut a);
+        assert!(a.blame.card.is_some(), "{}", a.message);
         a.compare(None, false).unwrap();
         drain(&mut a);
         action(&mut a, Action::History(0));
@@ -2056,6 +2219,7 @@ fn keep_current_tab_includes_git_views() {
             View::History => 1,
             View::Compare => 2,
             View::Diff => 3,
+            View::Commit => 4,
         });
         press(&mut a, Key::Ch(' '));
         press(&mut a, Key::Ch('Q'));
@@ -2064,6 +2228,7 @@ fn keep_current_tab_includes_git_views() {
         assert_eq!(a.git.history.is_some(), view == View::History);
         assert_eq!(a.git.compare.is_some(), view == View::Compare);
         assert_eq!(a.git.diff.is_some(), view == View::Diff);
+        assert_eq!(a.blame.card.is_some(), view == View::Commit);
     }
 }
 
