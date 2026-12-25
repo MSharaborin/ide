@@ -80,6 +80,7 @@ impl App {
                 Action::Pull
                     | Action::Push
                     | Action::Switch(_)
+                    | Action::Track(_)
                     | Action::Create(_)
                     | Action::Commit(_)
             )
@@ -98,8 +99,10 @@ impl App {
                 "Сначала сохраните решение конфликта · Ctrl+S",
             ));
         }
-        if matches!(action, Action::Pull | Action::Switch(_) | Action::Create(_))
-            && (self.tabs.iter().any(Buffer::dirty) || self.job.is_some())
+        if matches!(
+            action,
+            Action::Pull | Action::Switch(_) | Action::Track(_) | Action::Create(_)
+        ) && (self.tabs.iter().any(Buffer::dirty) || self.job.is_some())
         {
             return Err(io::Error::other("Сохраните файлы и завершите запуск"));
         }
@@ -112,10 +115,15 @@ impl App {
         {
             self.git.history_ref = None;
         }
+        let branches = matches!(action, Action::Branches);
         if !matches!(action, Action::Status) || self.git.job.is_none() {
             self.git.start(action)?;
         }
         self.panel(Panel::Git, true);
+        if branches {
+            // Capture the search text even while status or for-each-ref is running.
+            self.ask(Ask::Branches(Vec::new()), "Ветки", vec![]);
+        }
         Ok(())
     }
     fn poll_git(&mut self) -> io::Result<bool> {
@@ -204,6 +212,7 @@ impl App {
                             self.git.status();
                             if let Some(next) = after {
                                 self.git.start(match next {
+                                    git::AfterStatus::Branches => Action::Branches,
                                     git::AfterStatus::Targets(target) => Action::Targets(target),
                                     git::AfterStatus::History => Action::History(0),
                                 })?;
@@ -214,13 +223,8 @@ impl App {
                                 self.git.refresh_diff = true;
                             }
                         }
-                        Kind::Branches if code == 0 => {
-                            let names = String::from_utf8_lossy(&self.git.raw)
-                                .lines()
-                                .map(String::from)
-                                .collect();
-                            self.ask(Ask::Branches, "Ветка", names)
-                        }
+                        Kind::Status(Some(git::AfterStatus::Branches)) => self.show_branches(false),
+                        Kind::Branches => self.show_branches(code == 0),
                         Kind::Index { stage, count } => {
                             if code == 0 {
                                 let action = if stage {

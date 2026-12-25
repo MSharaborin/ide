@@ -83,7 +83,7 @@ enum Ask {
     Delete(PathBuf),
     Origin,
     Commit,
-    Branches,
+    Branches(Vec<git::Branch>),
     GitTarget(git::operations::Target, Vec<String>),
     GitConfirm(Box<git::operations::Request>),
     Squash(git::operations::Squash),

@@ -68,6 +68,95 @@ mod tests {
     }
 
     #[test]
+    fn derive_completes_attribute_and_traits_offline() {
+        let (_dir, mut app) = editor("struct Demo;\n");
+        for ch in "#[der".chars() {
+            app.handle(Key::Ch(ch)).unwrap();
+        }
+        let menu = app.completion.as_ref().unwrap();
+        assert_eq!(menu.items, ["derive"]);
+        assert_eq!(menu.suffix("derive"), "(…)");
+        app.handle(Key::Enter).unwrap();
+        assert_eq!(app.tabs[0].line(), "#[derive()]");
+        assert_eq!(app.tabs[0].x, "#[derive(".len());
+        assert_eq!(app.completion.as_ref().unwrap().items[0], "Debug");
+        for ch in "Deb".chars() {
+            app.handle(Key::Ch(ch)).unwrap();
+        }
+        assert_eq!(app.completion.as_ref().unwrap().items, ["Debug"]);
+        app.handle(Key::Enter).unwrap();
+        for ch in ", ".chars() {
+            app.handle(Key::Ch(ch)).unwrap();
+        }
+        let menu = app.completion.as_ref().unwrap();
+        assert!(!menu.items.iter().any(|name| name == "Debug"));
+        assert_eq!(menu.items[0], "Clone");
+        app.handle(Key::Ctrl('y')).unwrap();
+        for ch in ")]".chars() {
+            app.handle(Key::Ch(ch)).unwrap();
+        }
+        let b = &app.tabs[0];
+        assert_eq!(b.line(), "#[derive(Debug, Clone)]");
+        assert_eq!(b.x, b.len());
+        assert!(app.completion.is_none());
+    }
+
+    #[test]
+    fn derive_respects_existing_parentheses_and_auto_pairs() {
+        for (text, pairs, expected) in [
+            ("#[der", false, "#[derive"),
+            ("#[der(Debug)]", true, "#[derive(Debug)]"),
+            ("#[derive", true, "#[derive()"),
+        ] {
+            let (_dir, mut app) = editor(text);
+            app.settings.0["auto_pairs"] = json!(pairs);
+            app.tabs[0].x = text.find('(').unwrap_or(text.len());
+            app.handle(Key::Ctrl('n')).unwrap();
+            app.handle(Key::Enter).unwrap();
+            assert_eq!(app.tabs[0].line(), expected);
+            app.tabs[0].undo();
+            assert_eq!(app.tabs[0].line(), text);
+        }
+    }
+
+    #[test]
+    fn derive_context_is_lexical_and_merges_custom_macros() {
+        let (_dir, mut app) = editor("#[derive(\n  Debug, /* Clone, */\n  De");
+        assert!(crate::completion::wants_server(&app.tabs[0], false));
+        app.completion = Completion::new(&app.tabs[0], false);
+        app.merge_completion(
+            &json!([
+                {"label":"Debug"}, {"label":"Default"}, {"label":"Deserialize"},
+                {"label":"DeriveOther", "additionalTextEdits":[{}]}
+            ]),
+            false,
+        );
+        assert_eq!(
+            app.completion.as_ref().unwrap().items,
+            ["Default", "Deserialize"]
+        );
+        app.handle(Key::Down).unwrap();
+        app.handle(Key::Enter).unwrap();
+        assert_eq!(app.tabs[0].line(), "  Deserialize");
+        let (_dir, mut app) = editor("");
+        let b = &mut app.tabs[0];
+        for prefix in [
+            "derive(Deb",
+            "let x = [Deb",
+            "#[other(Deb",
+            "#[derive(Clone)]\nDeb",
+            "// #[derive(Deb",
+            "/* #[derive(\nDeb",
+            "r#\"#[derive(Deb",
+            "#[derive(serde::Deb",
+        ] {
+            b.insert(prefix);
+            assert!(Completion::new(b, false).is_none(), "{prefix}");
+            b.undo();
+        }
+    }
+
+    #[test]
     fn rust_local_keywords_and_members_use_different_contexts() {
         let (_dir, mut app) = editor(
             "fn main() { list.push(1); other.pull(); Vec::new(); if price!=0 {} }\n\

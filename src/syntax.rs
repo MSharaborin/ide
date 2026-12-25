@@ -1,6 +1,7 @@
 mod c;
 pub mod database;
 mod docker;
+mod go;
 pub mod python;
 pub mod rust;
 mod yaml;
@@ -17,6 +18,7 @@ pub const CYAN: u8 = 117;
 
 pub fn keywords(lang: &str) -> &'static [&'static str] {
     match lang {
+        "Go" => go::KEYWORDS,
         "C" => &[
             "auto",
             "break",
@@ -97,6 +99,7 @@ pub fn keywords(lang: &str) -> &'static [&'static str] {
 #[derive(Clone, PartialEq, Eq)]
 pub enum State {
     C(c::C),
+    Go(go::Go),
     Plain(&'static str),
     Python(python::Python),
     Rust(rust::Rust),
@@ -109,6 +112,7 @@ impl State {
     fn new(lang: &'static str) -> Self {
         match lang {
             "C" => Self::C(c::C::default()),
+            "Go" => Self::Go(go::Go::default()),
             "Python" => Self::Python(python::Python::default()),
             "Rust" => Self::Rust(rust::Rust::default()),
             "YAML" => Self::Yaml(yaml::Yaml::default()),
@@ -126,6 +130,9 @@ impl State {
             Self::C(c) => {
                 c.spans(line, emit);
             }
+            Self::Go(go) => {
+                go.spans(line, emit);
+            }
             Self::Plain(lang) => plain_spans(lang, line, emit),
             Self::Python(python) => {
                 python.spans(line, emit);
@@ -142,6 +149,9 @@ impl State {
     pub fn in_code(&mut self, before: &str) -> bool {
         if let Self::C(c) = self {
             return c.spans(before, |_, _| {});
+        }
+        if let Self::Go(go) = self {
+            return go.spans(before, |_, _| {});
         }
         if let Self::Rust(rust) = self {
             return matches!(rust.spans(before, |_, _| {}), rust::Cursor::Code) || rust.in_field();
@@ -217,18 +227,22 @@ fn plain_spans<'a>(lang: &str, mut s: &'a str, mut emit: impl FnMut(&'a str, u8)
     }
 }
 
+fn quoted_end(s: &str, quote: char) -> Option<usize> {
+    let mut escaped = false;
+    for (i, ch) in s.char_indices().skip(1) {
+        if ch == quote && !escaped {
+            return Some(i + ch.len_utf8());
+        }
+        escaped = ch == '\\' && !escaped;
+    }
+    None
+}
+
 fn code_token(lang: &str, s: &str) -> (usize, u8) {
     let c = s.chars().next().unwrap();
     let mut end = c.len_utf8();
     let color = if c == '"' || c == '\'' {
-        let mut escaped = false;
-        for ch in s[end..].chars() {
-            end += ch.len_utf8();
-            if ch == c && !escaped {
-                break;
-            }
-            escaped = ch == '\\' && !escaped
-        }
+        end = quoted_end(s, c).unwrap_or(s.len());
         if s[end..].trim_start().starts_with(':') {
             CYAN
         } else {

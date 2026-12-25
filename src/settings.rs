@@ -24,6 +24,7 @@ const COLOR_FIELDS: &[(&str, &str)] = &[
     ("git_colors", "staged"),
     ("git_colors", "unstaged"),
     ("git_colors", "untracked"),
+    ("indent_guides", "color"),
     ("scrollbar", "track_color"),
     ("scrollbar", "cursor_color"),
     ("scrollbar", "change_color"),
@@ -116,6 +117,7 @@ impl Settings {
             "docker",
             "line_wrap",
             "git_colors",
+            "indent_guides",
             "scrollbar",
             "fonts/docker",
             "fonts",
@@ -151,6 +153,7 @@ impl Settings {
             "line_wrap/docker",
             "line_wrap/markdown",
             "line_wrap/txt",
+            "indent_guides/enabled",
             "scrollbar/enabled",
             "scrollbar/show_changes",
             "scrollbar/show_errors",
@@ -314,6 +317,14 @@ impl Settings {
         {
             return Err(io::Error::other("settings.json · tab_size от 1 до 8"));
         }
+        if let Some(step) = data.pointer("/indent_guides/step")
+            && !matches!(step.as_str(), Some("auto" | "tab_size"))
+            && !matches!(step.as_u64(), Some(1..=8))
+        {
+            return Err(io::Error::other(
+                "settings.json · indent_guides.step ожидает auto, tab_size или целое число от 1 до 8",
+            ));
+        }
         if let Some(limit) = data.get("max_line_length")
             && !matches!(limit.as_u64(), Some(0..=65535))
         {
@@ -407,6 +418,22 @@ impl Settings {
         self.0["max_line_length"]
             .as_u64()
             .unwrap_or_else(|| DEFAULTS["max_line_length"].as_u64().unwrap()) as usize
+    }
+
+    pub fn indent_guides(&self, b: &mut Buffer) -> Option<(usize, Color)> {
+        let config = &self.0["indent_guides"];
+        if config["enabled"] == false {
+            return None;
+        }
+        let step = &config["step"];
+        let size = if let Some(n) = step.as_u64() {
+            n as usize
+        } else if step == "tab_size" {
+            self.tab_size()
+        } else {
+            b.detected_indent().unwrap_or_else(|| self.tab_size())
+        };
+        Some((size, self.color("indent_guides", "color")))
     }
 
     pub fn highlight_git(&self) -> bool {
@@ -515,6 +542,7 @@ impl App {
                 "ruff",
                 "tools",
                 "git_colors",
+                "indent_guides",
                 "scrollbar",
                 "terminal",
                 "fonts",
@@ -708,6 +736,42 @@ mod tests {
     }
 
     #[test]
+    fn indent_guide_modes_colors_and_old_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("demo.yml");
+        std::fs::write(&path, "root:\n  child:\n    leaf: true").unwrap();
+        let mut b = Buffer::load(&path).unwrap();
+        let old = Settings::parse("{}").unwrap();
+        assert_eq!(old.indent_guides(&mut b), Some((2, Rgb([85, 90, 112]))));
+        for (step, size) in [
+            (json!("auto"), 2),
+            (json!("tab_size"), 3),
+            (json!(1), 1),
+            (json!(8), 8),
+        ] {
+            let config = json!({"tab_size":3, "indent_guides":{"step":step,"color":"#10abEF"}});
+            let settings = Settings::parse(&config.to_string()).unwrap();
+            assert_eq!(
+                settings.indent_guides(&mut b),
+                Some((size, Rgb([16, 171, 239])))
+            );
+        }
+        let disabled = Settings::parse(r#"{"indent_guides":{"enabled":false}}"#).unwrap();
+        assert_eq!(disabled.indent_guides(&mut b), None);
+        for step in [
+            json!(0),
+            json!(9),
+            json!(2.5),
+            json!(null),
+            json!("4"),
+            json!("tab"),
+        ] {
+            let config = json!({"indent_guides":{"step":step}});
+            assert!(Settings::parse(&config.to_string()).is_err());
+        }
+    }
+
+    #[test]
     fn scrollbar_defaults_overrides_and_disabled_state() {
         let old = Settings::parse("{}").unwrap();
         let style = old.scrollbar().unwrap();
@@ -842,6 +906,9 @@ mod tests {
             "[]",
             r#"{"layout": 1}"#,
             r#"{"scrollbar":true}"#,
+            r#"{"indent_guides":true}"#,
+            r#"{"indent_guides":{"enabled":0}}"#,
+            r#"{"indent_guides":{"color":false}}"#,
             r#"{"scrollbar":{"enabled":1}}"#,
             r#"{"scrollbar":{"show_errors":"true"}}"#,
             r#"{"scrollbar":{"show_changes":null}}"#,

@@ -1,3 +1,4 @@
+mod branches;
 pub mod compare;
 pub mod conflicts;
 pub mod operations;
@@ -8,6 +9,7 @@ use crate::{
     diff::{Diff, Source, Version},
     review::History,
 };
+pub use branches::Branch;
 use std::{
     ffi::OsStr,
     io::{self, BufWriter, Seek, Write},
@@ -103,11 +105,13 @@ pub enum Action {
     Targets(operations::Target),
     Check(operations::Request),
     Switch(String),
+    Track(String),
     Create(String),
 }
 
 #[derive(Clone, Copy, Debug)]
 pub enum AfterStatus {
+    Branches,
     Targets(operations::Target),
     History,
 }
@@ -212,6 +216,10 @@ impl Git {
             && let Kind::Status(after) = &mut job.kind
         {
             match a {
+                Branches => {
+                    *after = Some(AfterStatus::Branches);
+                    return Ok(());
+                }
                 Targets(target) => {
                     *after = Some(AfterStatus::Targets(target));
                     return Ok(());
@@ -282,7 +290,12 @@ impl Git {
             }
             Branches => {
                 kind = Kind::Branches;
-                cmd.args(["branch", "--format=%(refname:short)"]);
+                cmd.args([
+                    "for-each-ref",
+                    "--format=%(refname)%09%(upstream)%09%(symref)",
+                    "refs/heads",
+                    "refs/remotes",
+                ]);
             }
             Compare(reference, work) => {
                 kind = Kind::Compare(compare::Phase::Status);
@@ -425,7 +438,11 @@ impl Git {
                 cmd.args(["pull", "--ff-only"]);
             }
             Switch(name) => {
-                cmd.args(["switch", "--", &name]);
+                cmd.args(["switch", "--no-guess", "--", &name]);
+            }
+            Track(reference) => {
+                // Git derives the local name from the selected remote's fetch refspec.
+                cmd.args(["switch", "--track", "--", &reference]);
             }
             Create(name) => {
                 cmd.args(["switch", "-c", &name]);

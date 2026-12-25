@@ -298,7 +298,11 @@ impl App {
         }
         if matches!(
             p.ask,
-            Ask::Tabs { .. } | Ask::Explorer | Ask::Repositories(_) | Ask::GitTarget(..)
+            Ask::Tabs { .. }
+                | Ask::Explorer
+                | Ask::Repositories(_)
+                | Ask::GitTarget(..)
+                | Ask::Branches(_)
         ) {
             let (left, width, first, rows) = p.picker_layout(self);
             let explorer = matches!(p.ask, Ask::Explorer);
@@ -323,7 +327,9 @@ impl App {
                     self.prompt = Some(p);
                     return Ok(());
                 };
-                if let Ask::GitTarget(target, names) = &p.ask {
+                if let Ask::Branches(branches) = &p.ask {
+                    self.git_action(branches[index].switch_action(branches)?)?;
+                } else if let Ask::GitTarget(target, names) = &p.ask {
                     self.select_git_target(*target, &names[index])?;
                 } else if let Ask::Repositories(picker) = &p.ask {
                     self.switch_repository(&picker.repos[index])?;
@@ -498,11 +504,6 @@ impl App {
                     Ask::Find => {
                         if let Some(name) = selected {
                             self.open(&self.tree.root.join(name))?
-                        }
-                    }
-                    Ask::Branches => {
-                        if let Some(name) = selected {
-                            self.git_action(Action::Switch(name))?
                         }
                     }
                     Ask::Binary(debug) => {
@@ -1251,6 +1252,15 @@ impl App {
             && (manual || key == Back || matches!(key, Ch(c) if c.is_alphanumeric() || c == '_'));
         let member =
             self.insert && (matches!(key, Ch('.' | ':')) || (b.lang() == "C" && key == Ch('>')));
+        let attribute = self.insert
+            && b.lang() == "Rust"
+            && match key {
+                Ch('[' | '(' | ',') => true,
+                Ch(' ') => b.line()[..editor::byte(b.line(), b.x)]
+                    .trim_end()
+                    .ends_with(['(', ',', '[']),
+                _ => false,
+            };
         match key {
             Left => b.x = b.x.saturating_sub(1),
             Right => b.x = (b.x + 1).min(b.len()),
@@ -1312,9 +1322,11 @@ impl App {
         }
         if check_path && let Some(path) = completion::path_context(b) {
             self.completion = completion::Completion::files(b, path);
-        } else if suggest || member {
-            self.lsp.complete(b, &self.settings, manual, backwards);
-            if suggest || matches!(b.lang(), "Rust" | "C") {
+        } else if suggest || member || attribute {
+            if suggest || member {
+                self.lsp.complete(b, &self.settings, manual, backwards);
+            }
+            if suggest || matches!(b.lang(), "Rust" | "C" | "Go") {
                 self.completion =
                     completion::Completion::refresh(b, manual, self.completion.take(), auto_pairs);
             }
