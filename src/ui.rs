@@ -88,6 +88,26 @@ impl Screen {
     fn line(&mut self, y: usize, fg: u8, bg: u8, s: &str) {
         self.text(0, y, self.w, fg, bg, s)
     }
+    fn file_status(&mut self, branch: &str, path: &str, details: &str) {
+        let y = self.h - 2;
+        let mut x = 9; // eight cells for the mode and one space
+        let gap = if branch.is_empty() { 0 } else { 2 };
+        let path_width = columns(path);
+        let branch_width = columns(branch);
+        // Borrow unused space from the usual 29-cell language/position field first.
+        let needed = x + branch_width + gap + path_width + 1;
+        let right = (self.w - 29).max(needed.min(self.w.saturating_sub(columns(details))));
+        let room = right - x - gap - 1;
+        if !branch.is_empty() {
+            // If both labels are long, preserve the ends of the branch and file names.
+            let width = branch_width.min(room - path_width.min(room / 2));
+            self.text(x, y, width + gap, PURPLE, BAR, &path_tail(branch, width));
+            x += width + gap;
+        }
+        let width = right - x - 1;
+        self.text(x, y, width, TEXT, BAR, &path_tail(path, width));
+        self.text(right, y, self.w - right, CYAN, BAR, details);
+    }
     fn commit_editor(&mut self, x: usize, y: usize, height: usize, p: &Prompt, staged: usize) {
         let width = self.w - x - 1;
         self.text(
@@ -217,12 +237,7 @@ impl App {
             },
         );
         s.text(w - 30, 0, 10, GOLD, BAR, " ◆ Debug");
-        let git_button = if self.git.service.is_some() {
-            format!(" Git  {}", self.git.label())
-        } else {
-            format!(" Git  {}", self.git.branch)
-        };
-        s.text(w - 20, 0, 20, PURPLE, BAR, &git_button);
+        s.text(w - 20, 0, 20, PURPLE, BAR, " Git");
         let finding_file = self
             .prompt
             .as_ref()
@@ -368,6 +383,8 @@ impl App {
             let limit = self.settings.max_line_length();
             let ruler = (!wrap && limit > 0 && (b.left..b.left + w - code).contains(&limit))
                 .then_some(limit);
+            let guides = self.settings.indent_guides(b);
+            let mut protected = Vec::new();
             let mut syntax = b.syntax_at_top();
             let analysis = (!self.insert && self.settings.0["highlight_unused"] != false)
                 .then(|| b.analysis());
@@ -470,6 +487,16 @@ impl App {
                 let mut pos = part.byte;
                 let mut character = part.character;
                 let mut guide = ruler;
+                let indent = if let Some((step, _)) = guides
+                    && part.byte == 0
+                    && matches!(bg, BG | BAR)
+                {
+                    let depth = b.guide_indent(row);
+                    (depth - depth % step).min(b.left + w - code)
+                } else {
+                    0
+                };
+                protected.clear();
                 let mut matches = b.query.iter().flat_map(|query| query.find_iter(original));
                 let mut selected = matches.next();
                 s.at(code, y, TEXT, bg);
@@ -480,7 +507,9 @@ impl App {
                             break;
                         }
                         let size = width(c);
-                        if col >= b.left && col + size <= b.left + w - code {
+                        if col >= b.left && col + size <= b.left + w - code
+                            || c == '\t' && col + size > b.left && col < b.left + w - code
+                        {
                             while selected.is_some_and(|m| m.end() <= pos) {
                                 selected = matches.next()
                             }
@@ -498,6 +527,9 @@ impl App {
                                     (color, bg)
                                 };
                             // Never draw a line over a glyph or a selection/search highlight.
+                            if col < indent && !matches!(colors.1, BG | BAR) {
+                                protected.push(col..col + size);
+                            }
                             if guide.is_some_and(|n| (col..col + size).contains(&n)) {
                                 if !matches!(colors.1, BG | BAR) {
                                     guide = None;
@@ -507,11 +539,12 @@ impl App {
                                 }
                             }
                             if style != Some(colors) {
-                                s.at(code + col - b.left, y, colors.0, colors.1);
+                                s.at(code + col.saturating_sub(b.left), y, colors.0, colors.1);
                                 style = Some(colors)
                             }
                             if c == '\t' {
-                                s.data.push_str("    ")
+                                let visible = (col + size).min(b.left + w - code) - col.max(b.left);
+                                s.data.extend(std::iter::repeat_n(' ', visible));
                             } else {
                                 s.data.push(if c.is_control() { '�' } else { c })
                             }
@@ -526,6 +559,20 @@ impl App {
                     syntax.spans(original, |_, color| draw_token(line, color));
                 } else {
                     syntax.spans(line, draw_token);
+                }
+                if let Some((step, color)) = guides
+                    && indent > b.left
+                {
+                    if col < indent && selection.as_ref().is_some_and(|r| r.contains(&character)) {
+                        protected.push(col..indent);
+                    }
+                    let mut blocked = protected.iter().peekable();
+                    for n in (b.left.next_multiple_of(step)..indent).step_by(step) {
+                        while blocked.next_if(|span| span.end <= n).is_some() {}
+                        if Some(n) != ruler && blocked.peek().is_none_or(|span| span.start > n) {
+                            s.text(code + n - b.left, y, 1, color, bg, "│");
+                        }
+                    }
                 }
                 if let Some(n) = guide {
                     s.text(code + n - b.left, y, 1, RULER, bg, "│");
@@ -598,7 +645,9 @@ impl App {
                                         "dir"
                                     } else if menu.paths {
                                         "file"
-                                    } else if i >= menu.local_count || !suffix.is_empty() {
+                                    } else if i >= menu.local_count
+                                        || (!suffix.is_empty() && !menu.derive_pair)
+                                    {
                                         "lsp"
                                     } else if keyword {
                                         "key"
@@ -805,26 +854,19 @@ impl App {
                         .unwrap_or(&self.git.branch)
                 ),
             );
-        } else if let Some(b) = self.tabs.get(self.tab) {
-            s.text(
-                9,
-                h - 2,
-                w - 38,
-                TEXT,
-                BAR,
-                &b.path
-                    .strip_prefix(&self.tree.root)
-                    .unwrap_or(&b.path)
-                    .to_string_lossy(),
-            );
-            s.text(
-                w - 29,
-                h - 2,
-                29,
-                CYAN,
-                BAR,
-                &format!("{}  UTF-8   {}:{}", b.lang(), b.y + 1, b.x + 1),
-            )
+        } else {
+            let service = self.git.service.as_ref().map(|_| self.git.label());
+            let branch = service.as_deref().unwrap_or(&self.git.branch);
+            if let Some(b) = self.tabs.get(self.tab) {
+                let path = b.path.strip_prefix(&self.tree.root).unwrap_or(&b.path);
+                s.file_status(
+                    branch,
+                    &path.to_string_lossy(),
+                    &format!("{}  UTF-8   {}:{}", b.lang(), b.y + 1, b.x + 1),
+                );
+            } else if !branch.is_empty() {
+                s.text(9, h - 2, w - 9, PURPLE, BAR, branch);
+            }
         }
         let hint = if self.shell_focused() {
             " Ctrl+Q / [■] завершить   × скрыть   PgUp/Dn прокрутка"
@@ -972,7 +1014,11 @@ impl App {
         } else if let Some(p) = &self.prompt
             && matches!(
                 p.ask,
-                Ask::Tabs { .. } | Ask::Explorer | Ask::Repositories(_) | Ask::GitTarget(..)
+                Ask::Tabs { .. }
+                    | Ask::Explorer
+                    | Ask::Repositories(_)
+                    | Ask::GitTarget(..)
+                    | Ask::Branches(_)
             )
         {
             self.draw_picker(&mut s, p);
@@ -1085,6 +1131,7 @@ impl App {
         let (x, width, first, rows) = p.picker_layout(self);
         let explorer = matches!(p.ask, Ask::Explorer);
         let scanning = matches!(&p.ask, Ask::Repositories(picker) if picker.scanning);
+        let loading_branches = matches!(&p.ask, Ask::Branches(branches) if branches.is_empty());
         let count = p.matches().count();
         let prefix = if explorer {
             s.text(
@@ -1097,7 +1144,11 @@ impl App {
             );
             " / ".to_string()
         } else {
-            let progress = if scanning { "…" } else { "" };
+            let progress = if scanning || loading_branches {
+                "…"
+            } else {
+                ""
+            };
             format!(
                 "  {}{progress}  {count}/{}  │ Поиск  ",
                 p.label,
@@ -1125,6 +1176,8 @@ impl App {
                 SELECT,
                 if scanning {
                     " Поиск репозиториев…"
+                } else if loading_branches {
+                    " Загрузка веток…"
                 } else if width < 20 {
                     " Нет файлов"
                 } else {
@@ -1134,7 +1187,29 @@ impl App {
             bottom += 1;
         }
         for (i, (index, label)) in p.filtered().enumerate().skip(first).take(rows) {
-            let marker = if let Ask::Repositories(picker) = &p.ask {
+            let remote = matches!(&p.ask, Ask::Branches(branches) if branches[index].remote());
+            let marker = if matches!(p.ask, Ask::Branches(_)) {
+                if i == p.index {
+                    let kind = if remote {
+                        "Удалённая"
+                    } else {
+                        "Локальная"
+                    };
+                    s.line(
+                        s.h - 2,
+                        TEXT,
+                        BAR,
+                        &path_tail(&format!("{kind} · {label}"), s.w),
+                    );
+                }
+                if remote {
+                    "↗"
+                } else if label == &self.git.branch {
+                    "✓"
+                } else {
+                    " "
+                }
+            } else if let Ask::Repositories(picker) = &p.ask {
                 let repo = &picker.repos[index];
                 if i == p.index {
                     s.line(
@@ -1172,6 +1247,12 @@ impl App {
                     self.settings.git_color(group),
                     if i == p.index { SELECT } else { BAR },
                 )
+            } else if remote {
+                if i == p.index {
+                    (BG.into(), RED)
+                } else {
+                    (RED.into(), SELECT)
+                }
             } else if i == p.index {
                 (BG.into(), BLUE)
             } else {
@@ -1207,6 +1288,8 @@ impl App {
             BAR,
             if matches!(p.ask, Ask::Repositories(_)) {
                 "  ↑ ↓  Enter выбрать  Esc назад   + Staged   ~ Unstaged   ? Untracked"
+            } else if matches!(p.ask, Ask::Branches(_)) {
+                "  ↑ ↓  Enter переключить  Esc назад   ✓ текущая   ↗ удалённая"
             } else {
                 "  ↑ ↓ выбор   Enter открыть   Esc назад   Ctrl+U очистить   PgUp/Dn листать"
             },

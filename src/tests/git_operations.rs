@@ -43,6 +43,107 @@ fn editor(root: &Path) -> App {
 }
 
 #[test]
+fn remote_picker_tracks_exact_remote_and_reuses_local_commits() {
+    let (_dir, root) = fixture();
+    for (remote, target) in [("origin", "main"), ("team", "topic")] {
+        git(&root, &["remote", "add", remote, "."]);
+        let reference = format!("refs/remotes/{remote}/feature/login");
+        git(&root, &["update-ref", &reference, target]);
+        git(
+            &root,
+            &[
+                "symbolic-ref",
+                &format!("refs/remotes/{remote}/HEAD"),
+                &reference,
+            ],
+        );
+    }
+    let mut a = editor(&root);
+    // Open the picker before the panel's background status has completed.
+    a.git_action(Action::Status).unwrap();
+    press(&mut a, Key::Ch('b'));
+    let p = a.prompt.as_ref().unwrap();
+    assert_eq!(
+        p.items,
+        [
+            "main",
+            "topic",
+            "origin/feature/login",
+            "team/feature/login"
+        ]
+    );
+    keys(&mut a, "TEAM/feature\n");
+    assert_eq!(a.git.branch, "feature/login", "{:?}", a.git.log.lines);
+    assert!(a.git.upstream);
+    assert_eq!(a.tabs[0].line(), "topic");
+    assert_eq!(
+        git(&root, &["rev-parse", "--symbolic-full-name", "@{u}"]),
+        "refs/remotes/team/feature/login"
+    );
+    commit(&root, "unpublished\n", "local only");
+    let head = git(&root, &["rev-parse", "HEAD"]);
+    keys(&mut a, "bmain\nbteam/feature\n");
+    assert_eq!(a.git.branch, "feature/login");
+    assert_eq!(git(&root, &["rev-parse", "HEAD"]), head);
+    assert_eq!(a.tabs[0].line(), "unpublished");
+    keys(&mut a, "bmain\nborigin/feature");
+    assert!(
+        a.handle(Key::Enter)
+            .unwrap_err()
+            .to_string()
+            .contains("уже существует")
+    );
+    assert_eq!(git(&root, &["branch", "--show-current"]), "main");
+    assert_eq!(
+        git(&root, &["config", "branch.feature/login.remote"]),
+        "team"
+    );
+    git(&root, &["branch", "-m", "feature/login", "local-name"]);
+    keys(&mut a, "bteam/feature\n");
+    assert_eq!(a.git.branch, "local-name");
+    assert_eq!(git(&root, &["rev-parse", "HEAD"]), head);
+    a.handle(Key::Ch('b')).unwrap();
+    a.handle(Key::Esc).unwrap();
+    drain(&mut a);
+    assert!(a.prompt.is_none(), "late branch list reopened the picker");
+}
+
+#[test]
+fn remote_switch_respects_local_edits_and_an_interrupted_operation() {
+    let (_dir, root) = fixture();
+    git(&root, &["remote", "add", "origin", "."]);
+    git(&root, &["update-ref", "refs/remotes/origin/new", "topic"]);
+    let mut a = editor(&root);
+    a.tabs[0].insert("draft ");
+    keys(&mut a, " ggborigin/new");
+    assert!(
+        a.handle(Key::Enter)
+            .unwrap_err()
+            .to_string()
+            .contains("Сохраните")
+    );
+    assert_eq!(a.tabs[0].line(), "draft base");
+    a.tabs[0].undo();
+    a.git.progress = Some(Operation::Rebase);
+    keys(&mut a, "borigin/new");
+    assert!(
+        a.handle(Key::Enter)
+            .unwrap_err()
+            .to_string()
+            .contains("приостановлена")
+    );
+    a.git.progress = None;
+    fs::write(root.join("src/file.txt"), "unsaved in Git\n").unwrap();
+    keys(&mut a, "borigin/new\n");
+    assert_eq!(git(&root, &["branch", "--show-current"]), "main");
+    assert!(git(&root, &["branch", "--list", "new"]).is_empty());
+    assert_eq!(
+        fs::read_to_string(root.join("src/file.txt")).unwrap(),
+        "unsaved in Git\n"
+    );
+}
+
+#[test]
 fn merge_diff3_undo_stage_and_continue() {
     let (_dir, root) = fixture();
     commit(&root, "main\n", "current");

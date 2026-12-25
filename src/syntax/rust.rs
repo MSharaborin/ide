@@ -53,12 +53,59 @@ impl Format {
     }
 }
 
+pub const DERIVES: &[&str] = &[
+    "Debug",
+    "Clone",
+    "Copy",
+    "Default",
+    "PartialEq",
+    "Eq",
+    "PartialOrd",
+    "Ord",
+    "Hash",
+];
+
+// Keep only the built-in traits already present in the current derive list.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum Attribute {
+    #[default]
+    None,
+    Hash,
+    Name,
+    Derive,
+    Argument(u16),
+    Path(u16),
+}
+
+impl Attribute {
+    fn token(self, token: &str) -> Self {
+        match (self, token) {
+            (_, "#") => Self::Hash,
+            (Self::Hash, "[") => Self::Name,
+            (Self::Name, "derive") => Self::Derive,
+            (Self::Derive, "(") => Self::Argument(0),
+            (Self::Path(seen), ",") => Self::Argument(seen),
+            (Self::Argument(seen) | Self::Path(seen), name)
+                if name == "::" || name.starts_with(|c: char| c == '_' || c.is_alphabetic()) =>
+            {
+                let bit = DERIVES
+                    .iter()
+                    .position(|&s| s == name)
+                    .map_or(0, |i| 1 << i);
+                Self::Path(seen | bit)
+            }
+            _ => Self::None,
+        }
+    }
+}
+
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Rust {
     string: bool,
     raw_hashes: Option<usize>,
     block: usize,
     format: Format,
+    pub attribute: Attribute,
 }
 
 pub enum Cursor {
@@ -117,6 +164,7 @@ impl Rust {
                 };
                 if quote.starts_with('"') {
                     self.string = true;
+                    self.attribute = Attribute::None;
                     self.format = match self.format {
                         Format::Argument if plain.len() == s.len() => Format::Literal,
                         Format::Skip { .. } => self.format,
@@ -143,6 +191,7 @@ impl Rust {
             };
             if !s[..len].starts_with(char::is_whitespace) {
                 self.format = self.format.token(&s[..len]);
+                self.attribute = self.attribute.token(&s[..len]);
             }
             emit(&s[..len], color);
             s = &s[len..];

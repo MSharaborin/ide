@@ -25,6 +25,11 @@
   },
   "highlight_git": true,
   "highlight_unused": true,
+  "indent_guides": {
+    "enabled": true,
+    "step": "auto",
+    "color": "#555A70"
+  },
   "layout": {
     "docker_height": 16,
     "docker_containers_width": 32,

@@ -1,11 +1,12 @@
 use super::*;
 use std::collections::BTreeSet;
+use syntax::rust::{Attribute, DERIVES};
 
 mod rust;
 mod server;
 
 pub fn rust_builtin(name: &str) -> bool {
-    rust::PRELUDE.contains(&name)
+    name == "derive" || DERIVES.contains(&name) || rust::PRELUDE.contains(&name)
 }
 
 #[derive(Default)]
@@ -14,6 +15,7 @@ pub struct Completion {
     pub selected: usize,
     pub local_count: usize,
     pub paths: bool,
+    pub derive_pair: bool,
     prefix: String,
     candidates: Vec<server::Item>,
     navigated: bool,
@@ -49,6 +51,7 @@ struct Context<'a> {
     head: &'a str,
     prefix: &'a str,
     rust_field: bool,
+    attribute: Attribute,
 }
 
 fn context(b: &Buffer) -> Option<Context<'_>> {
@@ -58,11 +61,22 @@ fn context(b: &Buffer) -> Option<Context<'_>> {
     if prefix.starts_with(char::is_numeric) || b.line()[at..].starts_with(ident) {
         return None;
     }
+    let head = &before[..before.len() - prefix.len()];
     let mut state = b.syntax_at(b.y);
-    state.in_code(before).then(|| Context {
-        head: &before[..before.len() - prefix.len()],
+    // In Rust the partial name must not count as an already selected trait.
+    let fragment = if b.lang() == "Rust" { head } else { before };
+    if !state.in_code(fragment) {
+        return None;
+    }
+    let (rust_field, attribute) = match state {
+        syntax::State::Rust(rust) => (rust.in_field(), rust.attribute),
+        _ => (false, Attribute::None),
+    };
+    Some(Context {
+        head,
         prefix,
-        rust_field: matches!(state, syntax::State::Rust(rust) if rust.in_field()),
+        rust_field,
+        attribute,
     })
 }
 
@@ -73,6 +87,7 @@ pub fn wants_server(b: &Buffer, manual: bool) -> bool {
         }
         manual
             || server::member(b.lang(), ctx.head)
+            || (matches!(ctx.attribute, Attribute::Argument(_)) && !ctx.prefix.is_empty())
             || (b.lang() == "C"
                 && ctx.prefix.chars().count() >= 3
                 && !syntax::keywords("C").contains(&ctx.prefix))
@@ -122,6 +137,10 @@ impl Completion {
     }
 
     pub fn new(b: &Buffer, manual: bool) -> Option<Self> {
+        Self::local_items(b, manual, true)
+    }
+
+    fn local_items(b: &Buffer, manual: bool, auto_pairs: bool) -> Option<Self> {
         let keywords = syntax::keywords(b.lang());
         if keywords.is_empty() {
             return None;
@@ -130,10 +149,32 @@ impl Completion {
             head,
             prefix,
             rust_field,
+            attribute,
         } = context(b)?;
         let at = head.len() + prefix.len();
+        if attribute == Attribute::Name && "derive".starts_with(prefix) {
+            let pair = auto_pairs && !b.line()[at..].trim_start().starts_with('(');
+            if prefix == "derive" && !pair {
+                return None;
+            }
+            let mut menu = Self::local(prefix, vec!["derive".into()])?;
+            menu.derive_pair = pair;
+            return Some(menu);
+        }
+        if let Attribute::Argument(seen) = attribute {
+            let items = DERIVES
+                .iter()
+                .enumerate()
+                .filter(|&(i, &name)| {
+                    seen & (1 << i) == 0 && name.starts_with(prefix) && name != prefix
+                })
+                .map(|(_, &name)| name.to_owned())
+                .collect();
+            return Self::local(prefix, items);
+        }
         let rust = b.lang() == "Rust";
-        let receiver = if matches!(b.lang(), "Rust" | "C") && server::member(b.lang(), head) {
+        let receiver = if matches!(b.lang(), "Rust" | "C" | "Go") && server::member(b.lang(), head)
+        {
             Some(server::receiver_key(head)?)
         } else {
             None
@@ -249,7 +290,7 @@ impl Completion {
 
     // Refilter the previous reply while the server processes the new prefix.
     pub fn refresh(b: &Buffer, manual: bool, old: Option<Self>, auto_pairs: bool) -> Option<Self> {
-        let local = Self::new(b, manual);
+        let local = Self::local_items(b, manual, auto_pairs);
         let Some(old) = old.filter(|m| !m.candidates.is_empty()) else {
             return local;
         };
@@ -293,6 +334,9 @@ impl Completion {
     }
 
     fn call(&self, name: &str) -> Option<server::Call> {
+        if self.derive_pair && name == "derive" {
+            return Some(server::Call::Arguments);
+        }
         self.candidates
             .iter()
             .find(|item| item.name == name)
@@ -348,7 +392,9 @@ impl App {
                 } else if !rest.is_empty() {
                     b.insert(rest);
                 }
-                if menu.paths
+                if menu.derive_pair && name == "derive" {
+                    self.completion = Completion::new(b, false);
+                } else if menu.paths
                     && rest.ends_with('/')
                     && let Some(path) = path_context(b)
                 {
@@ -381,13 +427,18 @@ impl App {
         let Some(Context {
             prefix,
             rust_field: false,
+            attribute,
             ..
         }) = context(&self.tabs[self.tab])
         else {
             return false;
         };
         if matches!(self.tabs[self.tab].lang(), "Rust" | "C") {
-            let candidates = server::server_items(items, prefix, &self.tabs[self.tab]);
+            let mut candidates = server::server_items(items, prefix, &self.tabs[self.tab]);
+            if matches!(attribute, Attribute::Argument(_)) {
+                // The local list already accounts for traits used on previous lines.
+                candidates.retain(|item| !DERIVES.contains(&item.name.as_str()));
+            }
             let mut menu = self.completion.take().unwrap_or_else(|| Completion {
                 prefix: prefix.into(),
                 ..Completion::default()

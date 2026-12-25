@@ -99,7 +99,7 @@ class Session:
 def test(root, what):
     settings = root.parent / '.config/ide/settings.json'
     # Measure the standalone editor and exercise the built-in analysis in isolation.
-    if what in ('memory', 'shell', 'enter', 'wrap', 'drag-scroll', 'ruler', 'scrollbar', 'code-tools', 'shared-copy', 'external-edit', 'test-python', 'test-rust', 'c', 'c-dap'):
+    if what in ('memory', 'shell', 'enter', 'wrap', 'drag-scroll', 'ruler', 'indent-guides', 'scrollbar', 'code-tools', 'shared-copy', 'external-edit', 'test-python', 'test-rust', 'rust-derive', 'c', 'c-dap'):
         settings.parent.mkdir(parents=True)
         settings.write_text(json.dumps({'lsp': {'enabled': False}, 'ruff': {'on_save': False}}))
     if what == 'settings':
@@ -138,8 +138,8 @@ def test(root, what):
         (root/'src/main.rs').write_text('mod actions;\nfn main(){ actions::hello(); }\n')
         (root/'src/actions.rs').write_text('pub fn hello() {}\n')
     if what == 'git-preview':
-        subprocess.run(['git', 'init', '-q', root], check=True)
-    if what in ('git-operations', 'git-compare'):
+        subprocess.run(['git', 'init', '-q', '-b', 'feature/界-status', root], check=True)
+    if what in ('git-operations', 'git-compare', 'git-branches'):
         def history_git(*args):
             return subprocess.check_output(['git', *args], cwd=root, text=True).strip()
         history_git('init', '-q', '-b', 'main')
@@ -157,6 +157,10 @@ def test(root, what):
         history_git('switch', '-q', 'main')
         conflict.write_text('local text\n')
         history_git('commit', '-qam', 'local change')
+        if what == 'git-branches':
+            history_git('init', '--bare', '-q', '-b', 'main', '../central.git')
+            history_git('push', '-q', '../central.git', 'main', 'feature/test:refs/heads/feature/remote')
+            history_git('remote', 'add', 'origin', '../central.git')
     if what == 'git-services':
         def repo(where, *args):
             return subprocess.check_output(
@@ -1400,6 +1404,64 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
             s.send(':reload\r')
             assert cell(34, 123, '█', x=7) not in s.screen and cell(3, track, '│', x=7) not in s.screen
             assert file.read_text().splitlines()[30] == 'value_30 = 1#'
+        elif what == 'indent-guides':
+            def guides(color='#555A70'):
+                pattern = (r'\x1b\[(\d+);(\d+)H\x1b\[38;' + sgr(color) + r';48;5;\d+m│').encode()
+                return {(int(y), int(x)) for y, x in re.findall(pattern, s.screen)}
+
+            file = root/'demo.py'
+            original = 'def f():\n    if n:\n        return n\n\n    return 0\nend\n' + 'x'*86
+            file.write_text(original)
+            s.send(' ffdemo.py\r')
+            s.wait('Python  UTF-8')
+            assert guides() == {(4, 40), (5, 40), (5, 44), (6, 40), (7, 40)}, guides()
+            s.send('jj0vlll')
+            s.wait('VISUAL')
+            assert (5, 40) not in guides() and (5, 44) in guides()
+            s.send('\x1b0Vy')
+            s.wait('Скопировано в буфер обмена')
+            assert clipboard.read_text() == '        return n'
+            s.send('G$')
+            assert guides() == {(5, 42)}, guides()
+            s.send('gg/    if n\r')
+            assert (4, 40) not in guides() and (5, 40) in guides()
+            s.send('\x1b:settings\r')
+            assert json.loads(settings.read_text())['indent_guides'] == {
+                'enabled': True, 'step': 'auto', 'color': '#555A70'}
+            s.send(':s/#555A70/#1278AB/f\r:s/"step": "auto"/"step": 2/f\r\x13')
+            s.wait('Сохранено')
+            s.send(' q')
+            s.wait('Python  UTF-8')
+            assert not guides() and (5, 46) in guides('#1278AB')
+            assert file.read_text() == original
+            config = json.loads(settings.read_text())
+            config['indent_guides']['step'] = 'tab_size'
+            config.update(tab_size=3, max_line_length=3)
+            settings.write_text(json.dumps(config))
+            s.send(':reload\r')
+            s.wait('Настройки загружены')
+            assert (5, 40) in guides('#1278AB') and (5, 43) not in guides('#1278AB')
+            assert '\x1b[5;43H\x1b[38;5;240;48;5;234m│'.encode() in s.screen
+            config['indent_guides']['enabled'] = False
+            settings.write_text(json.dumps(config))
+            s.send(':reload\r')
+            assert not guides('#1278AB')
+            config.pop('indent_guides')
+            config['max_line_length'] = 0
+            settings.write_text(json.dumps(config))
+            s.send(':reload\r')
+            for name, lang in [
+                ('code.rs', 'Rust'), ('code.c', 'C'), ('code.go', 'Go'), ('code.toml', 'TOML'),
+                ('code.json', 'JSON'), ('code.yml', 'YAML'), ('Dockerfile', 'Dockerfile'),
+                ('compose.yaml', 'Docker Compose'), ('code.sql', 'SQL'), ('code.pgsql', 'PostgreSQL'),
+                ('code.mongo', 'MongoDB'), ('code.md', 'Markdown'), ('code.txt', 'Text'),
+            ]:
+                # The last line has spaces *after* its first 85 columns, at the wrap boundary.
+                body = 'outer\n  inner\n    value\n' if lang != 'Go' else 'outer\n\tinner\n\t\tvalue\n'
+                (root/name).write_text(body + 'x'*85 + '    more')
+                s.send(f' ff{name}\r')
+                s.wait(f'{lang}  UTF-8')
+                assert guides() == {(4, 40), (5, 40), (5, 44 if lang == 'Go' else 42)}, (name, guides())
         elif what == 'ruler':
             file = root/'demo.py'
             original = '\t界abCD\n123456界9\n\t\tq\n' + 'v'*90 + '\n' + 'z'*110
@@ -1632,6 +1694,45 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
             assert 'Нет обращений' not in s.read(.02)
             s.send('jj')
             s.wait('переменная title')
+        elif what == 'rust-derive':
+            file = root/'src/main.rs'
+            file.write_text('struct Demo;\nfn main() {}\n')
+            s.send(' ffmain.rs\rO#[der')
+            s.wait('std derive(…)')
+            s.send('\r')
+            s.wait('#[derive()]')
+            s.wait('std Debug')
+            s.send('Deb')
+            s.wait('std Debug')
+            assert 'var Demo' not in s.read(.01)
+            s.send('\r, ')
+            s.wait('std Clone')
+            assert 'std Debug' not in s.read(.01)
+            s.send('Cl\r)]\x1b:w\r')
+            assert file.read_text() == '#[derive(Debug, Clone)]\nstruct Demo;\nfn main() {}\n'
+        elif what == 'go-syntax':
+            file = root/'main_test.go'
+            body = ('package main\nimport "fmt"\nfunc example() {\n'
+                    '    var count int = 42 // число\n'
+                    '    fmt.Println(`текст\n// внутри строки`, count)\n}\n')
+            file.write_text(body)
+            s.send(' ffmain_test.go\r')
+            s.wait('Go  UTF-8')
+            s.wait('// внутри строки`, count)')
+            for color, token in [(141, 'package'), (111, 'example'), (117, 'int'),
+                                 (215, '42'), (103, '// число'), (111, 'Println'),
+                                 (150, '// внутри строки`')]:
+                pattern = fr'38;5;{color};48;5;\d+m'.encode() + re.escape(token.encode())
+                assert re.search(pattern, s.screen), token
+            s.send('\x1f\x13')
+            assert file.read_text() == '// ' + body
+            s.send('gcc\x13')
+            assert file.read_text() == body
+            s.send('Gifu')
+            s.wait('key func')
+            s.send('\x1b:e!\rGifmt.')
+            s.wait('var Println')
+            s.send('\x1b:e!\r')
         elif what == 'database':
             for name, lang, marker, line, colors in [
                 ('query.sql', 'SQL', '--', "SeLeCt count(*) FROM users WHERE id = 42; -- note",
@@ -2115,6 +2216,31 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
             s.send('\x1b')
             assert history_git('branch', '--show-current') == 'main'
             assert not history_git('status', '--porcelain')
+        elif what == 'git-branches':
+            s.send(' ffmessage.txt\r ggb')
+            s.wait('Ветки  2/2')
+            s.wait('✓ main')
+            assert 'origin/feature/remote' not in s.read(.02)
+            s.send('\x1bf')
+            s.wait('f  Fetch · готово')
+            s.send('b')
+            s.wait('Ветки  4/4')
+            s.wait('↗ origin/feature/remote')
+            assert b'38;5;210;48;5;237m' + ' ↗ origin/feature/remote'.encode() in s.screen
+            assert '↗ origin/HEAD' not in s.read(.01)
+            s.send('ORIGIN/feature')
+            s.wait('Удалённая · origin/feature/remote')
+            s.send('\r')
+            s.wait('R ▾ project · feature/remote')
+            s.wait('incoming text')
+            assert history_git('branch', '--show-current') == 'feature/remote'
+            assert history_git('rev-parse', '--symbolic-full-name', '@{u}') == 'refs/remotes/origin/feature/remote'
+            s.send('bmain')
+            s.wait('Локальная · main')
+            s.send('\x1b[<0;25;4M\x1b[<0;25;4m')
+            s.wait('R ▾ project · main')
+            s.wait('local text')
+            assert history_git('branch', '--show-current') == 'main'
         elif what == 'git-services':
             s.send(' ffsame.txt\rA draft\x1b gr')
             s.wait('Репозитории  3/3')
@@ -2148,6 +2274,7 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
             s.wait('Черновик · service draft')
             s.send('o')
             s.wait('feature/api changed')
+            s.wait('NORMAL links/api · feature/api  ')
             s.send('H')
             s.wait('main changed draft')
             s.send('\x13 gr')
@@ -2357,7 +2484,24 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
             assert actual.decode().strip() == url
             assert not subprocess.check_output(['git', 'ls-files'], cwd=root)
         elif what in ('git-preview', 'no-git'):
-            s.send(' ffdemo.py\ri')
+            s.send(' ffdemo.py\r')
+            if what == 'git-preview':
+                s.wait('NORMAL feature/界-status  demo.py')
+                assert 'Git  feature/' not in s.read(.02)
+                s.send('v')
+                s.wait('VISUAL feature/界-status  demo.py')
+                s.send('\x1b')
+                termios.tcsetwinsize(s.slave, (12, 48))
+                s.wait('NORMAL …界-status  demo.py')
+                s.wait('Python  UTF-8   1:1')
+                termios.tcsetwinsize(s.slave, (36, 124))
+                s.wait('NORMAL feature/界-status  demo.py')
+            else:
+                s.wait('NORMAL demo.py')
+                assert b'\x1b[35;10H\x1b[38;5;189;48;5;235mdemo.py' in s.screen
+            s.send('i')
+            if what == 'git-preview':
+                s.wait('INSERT feature/界-status  demo.py')
             git_click = '\x1b[<0;106;1M\x1b[<0;106;1m'
             s.send(git_click)
             s.wait('Git · просмотр' if what == 'git-preview' else 'нет репозитория Git')
@@ -2492,7 +2636,7 @@ os.execv(sys.executable, [sys.executable, '-u', {str(backend)!r}])
 
 if __name__ == '__main__':
     fonts = ['fonts'] if sys.platform == 'darwin' and not {'TMUX', 'STY'}.intersection(os.environ) else []
-    for what in (sys.argv[1:] or ['memory','shell','projects','sessions','project-search','text-search','explorer-search','file-copy','settings','ruler','wrap','paging','scrollbar','docker',*fonts,'resize','help','help-search','code-tools','yaml','docker-syntax','database','words','external-edit','editor-copy','shared-copy','drag-scroll','enter','line-edit','auto-pairs','completion','edit','mouse','tabs','tab-search','no-git','git-init','git-preview','git-review','git-operations','git-compare','git-services','git-explorer','git-tree','git-commit','log-copy','python-project','python-dap','python-tty','python-steps','rust']):
+    for what in (sys.argv[1:] or ['memory','shell','projects','sessions','project-search','text-search','explorer-search','file-copy','settings','ruler','indent-guides','wrap','paging','scrollbar','docker',*fonts,'resize','help','help-search','code-tools','rust-derive','yaml','docker-syntax','go-syntax','database','words','external-edit','editor-copy','shared-copy','drag-scroll','enter','line-edit','auto-pairs','completion','edit','mouse','tabs','tab-search','no-git','git-init','git-preview','git-review','git-operations','git-compare','git-branches','git-services','git-explorer','git-tree','git-commit','log-copy','python-project','python-dap','python-tty','python-steps','rust']):
         with tempfile.TemporaryDirectory() as d:
             project = Path(d) / 'project'
             project.mkdir()

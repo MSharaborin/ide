@@ -1,5 +1,6 @@
 use crate::terminal::{columns, width};
 mod angles;
+mod guides;
 mod newline;
 use std::{
     collections::{BTreeSet, VecDeque},
@@ -88,6 +89,7 @@ enum DiskState {
 
 pub struct Buffer {
     analysis: std::cell::OnceCell<crate::analysis::Index>,
+    guides: guides::Cache,
     syntax: std::cell::RefCell<crate::syntax::Cache>,
     pub path: PathBuf,
     pub changed: std::time::Instant,
@@ -173,6 +175,7 @@ impl Buffer {
             .collect();
         Self {
             analysis: Default::default(),
+            guides: Default::default(),
             syntax: Default::default(),
             path: path.into(),
             changed: std::time::Instant::now(),
@@ -418,6 +421,7 @@ impl Buffer {
     }
     fn swap(&mut self, c: Change) -> Change {
         self.analysis.take();
+        self.guides.invalidate(c.start);
         self.syntax.get_mut().invalidate(c.start);
         self.wrap.invalidate(c.start);
         self.anchor = None;
@@ -796,7 +800,7 @@ impl Buffer {
     pub fn toggle_comment(&mut self) -> io::Result<()> {
         let (marker, prefix) = match self.lang() {
             "Python" | "TOML" | "YAML" | "Dockerfile" | "Docker Compose" => ("#", "# "),
-            "Rust" | "C" | "MongoDB" => ("//", "// "),
+            "Rust" | "C" | "Go" | "MongoDB" => ("//", "// "),
             "SQL" | "PostgreSQL" => ("--", "-- "),
             _ => {
                 return Err(io::Error::other(
@@ -1046,6 +1050,7 @@ impl Buffer {
         match self.path.extension().and_then(|s| s.to_str()) {
             Some("rs") => "Rust",
             Some("c" | "h") => "C",
+            Some("go") => "Go",
             Some("py" | "pyw" | "pyi") => "Python",
             Some("toml") => "TOML",
             Some(ext) if ext.eq_ignore_ascii_case("yml") || ext.eq_ignore_ascii_case("yaml") => {
