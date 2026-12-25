@@ -126,6 +126,7 @@ pub enum Kind {
     Git,
     Index { stage: bool, count: usize },
     Diff,
+    Blame,
     History(usize),
     Files(bool),
     Compare(crate::git::compare::Phase),
@@ -171,7 +172,7 @@ impl Job {
         }
         // Index operations and clang-format supply their own input files.
         if !matches!(kind, Kind::Index { .. } | Kind::Format) {
-            cmd.stdin(if protocol {
+            cmd.stdin(if protocol || matches!(kind, Kind::Blame) {
                 Stdio::piped()
             } else {
                 Stdio::null()
@@ -193,6 +194,7 @@ impl Job {
                 Kind::Dap | Kind::LanguageServer => packets(out, &tx),
                 Kind::Run => stream(out, |text| tx.send(Msg::Stream(text)).is_ok()),
                 Kind::Format
+                | Kind::Blame
                 | Kind::Ruff
                 | Kind::Status(_)
                 | Kind::Remotes
@@ -240,6 +242,13 @@ impl Job {
             }
         });
         tx
+    }
+    pub fn write_contents(&mut self, contents: String) {
+        let mut input = self.child.stdin.take().expect("piped input");
+        thread::spawn(move || {
+            // A cancelled read can close the pipe before the whole buffer is sent.
+            let _ = input.write_all(contents.as_bytes());
+        });
     }
     pub fn send(&mut self, v: Value) -> io::Result<()> {
         let w = self

@@ -314,6 +314,10 @@ impl Input {
                     "1;2B" => ShiftDown,
                     "27;2;13~" => ShiftEnter,
                     "27;5;47~" => Ctrl('/'),
+                    "27;5;102~" | "27;6;70~" | "27;6;102~" => Ctrl('f'),
+                    "27;5;105~" => Ctrl('i'),
+                    "27;5;108~" => Ctrl('l'),
+                    "27;5;111~" => Ctrl('o'),
                     "H" | "1H" | "1~" => Home,
                     "F" | "1F" | "4~" => End,
                     "3~" => Delete,
@@ -456,6 +460,9 @@ mod tests {
         assert_eq!(parse("101;2:2;69"), Ch('E'));
         assert_eq!(parse("101;2:3"), Unknown);
         assert_eq!(parse("115;5"), Ctrl('s'));
+        assert_eq!(parse("105;5"), Ctrl('i'));
+        assert_eq!(parse("108;5"), Ctrl('l'));
+        assert_eq!(parse("111;5"), Ctrl('o'));
         assert_eq!(parse("1099::115;5"), Ctrl('s'));
         assert_eq!(parse("47;5"), Ctrl('/'));
         assert_eq!(parse("32;5"), Unknown);

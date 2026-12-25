@@ -80,7 +80,7 @@ struct Cell {
 
 struct Snapshot {
     frame: Frame,
-    layout: (usize, usize),
+    layout: (usize, usize, usize),
     view: View,
     panel: Option<Panel>,
 }
@@ -183,12 +183,12 @@ impl Renderer {
         mut frame: Frame,
         data: &mut String,
         cursor: &mut Option<(usize, usize)>,
-        layout: (usize, usize),
+        layout: (usize, usize, usize),
         view: View,
         panel: Option<Panel>,
     ) {
         frame.finish(data);
-        let (side, bottom) = layout;
+        let (side, bottom, status) = layout;
         let w = frame.cols;
         let rows = frame.cells.len() / w;
         let main = if view == View::File { "editor" } else { "git" };
@@ -233,7 +233,7 @@ impl Renderer {
         for (pane, x, right, y, end) in [
             ("explorer", 0, side, 1, bottom),
             (main, side, w, 2, bottom),
-            (lower, 0, w, bottom + 1, rows - 2),
+            (lower, 0, w, bottom + 1, status),
         ] {
             let Some(face) = self.faces.get(pane) else {
                 continue;
@@ -472,7 +472,7 @@ mod tests {
             frame.finish("last");
             let mut data = String::new();
             let mut cursor = Some((x, 2));
-            renderer.draw(frame, &mut data, &mut cursor, (0, 22), View::File, None);
+            renderer.draw(frame, &mut data, &mut cursor, (0, 22, 22), View::File, None);
             assert!(cursor.is_none());
             data.matches("1337;File=").count()
         };
@@ -504,7 +504,7 @@ mod tests {
             frame,
             &mut data,
             &mut cursor,
-            (20, 12),
+            (20, 12, 18),
             View::File,
             Some(Panel::Git),
         );
@@ -525,7 +525,7 @@ mod tests {
             frame,
             &mut data,
             &mut cursor,
-            (0, 12),
+            (0, 12, 18),
             View::History,
             Some(Panel::Terminal),
         );

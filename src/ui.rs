@@ -1,3 +1,4 @@
+mod blame;
 use super::*;
 use diff::Version;
 use projects::{BUTTON_WIDTH, Page};
@@ -88,8 +89,7 @@ impl Screen {
     fn line(&mut self, y: usize, fg: u8, bg: u8, s: &str) {
         self.text(0, y, self.w, fg, bg, s)
     }
-    fn file_status(&mut self, branch: &str, path: &str, details: &str) {
-        let y = self.h - 2;
+    fn file_status(&mut self, y: usize, branch: &str, path: &str, details: &str) {
         let mut x = 9; // eight cells for the mode and one space
         let gap = if branch.is_empty() { 0 } else { 2 };
         let path_width = columns(path);
@@ -189,6 +189,7 @@ impl App {
         let (side, bottom) = self.layout();
         let reading_help = self.panel == Some(Panel::Help) && self.focus == Focus::Panel;
         let mut unused_hint = String::new();
+        let status = self.status_row();
         let name = self
             .tree
             .root
@@ -368,7 +369,9 @@ impl App {
             let height = bottom - 2;
             let conflicts = self.git.conflicted(&b.path);
             let gutter = gutter_width(b.lines.len());
-            let code = side + gutter;
+            let authors = blame::Column::new(&self.settings, w - side - gutter);
+            let numbers = side + authors.width;
+            let code = numbers + gutter;
             b.sync_wrap(&self.settings, w - code);
             let wrap = b.wrap.width > 0;
             if !reading_help {
@@ -445,11 +448,21 @@ impl App {
                     BG
                 };
                 let bp = b.points.contains(&row);
+                if authors.width > 0 {
+                    let show = part.byte == 0 || visual == top;
+                    let info = if show { self.blame.line(b, row) } else { None };
+                    let placeholder = if show && visual == top {
+                        self.blame.error().unwrap_or(" …")
+                    } else {
+                        ""
+                    };
+                    authors.draw(&mut s, side, y, bg, info, placeholder);
+                }
                 if part.byte > 0 {
-                    s.text(side, y, gutter, DIM, bg, "↪");
+                    s.text(numbers, y, gutter, DIM, bg, "↪");
                 } else {
                     s.text(
-                        side,
+                        numbers,
                         y,
                         gutter,
                         if bp || error {
@@ -706,7 +719,8 @@ impl App {
             " VISUAL "
         } else {
             match self.focus {
-                Focus::Editor if self.view == View::Diff => " DIFF   ",
+                Focus::Editor if self.active_diff().is_some() => " DIFF   ",
+                Focus::Editor if self.view == View::Commit => " COMMIT ",
                 Focus::Editor if self.view == View::History => " LOG    ",
                 Focus::Editor if self.view == View::Compare => " COMPARE",
                 Focus::Editor => " NORMAL ",
@@ -714,10 +728,10 @@ impl App {
                 Focus::Panel => " PANEL  ",
             }
         };
-        s.line(h - 2, TEXT, BAR, "");
+        s.line(status, TEXT, BAR, "");
         s.text(
             0,
-            h - 2,
+            status,
             8,
             BG,
             if self.insert { GREEN } else { BLUE },
@@ -726,7 +740,7 @@ impl App {
         if self.shell_focused() {
             s.text(
                 9,
-                h - 2,
+                status,
                 w - 9,
                 CYAN,
                 BAR,
@@ -752,7 +766,7 @@ impl App {
                     d.selected().map_or("", |c| c.name())
                 )
             };
-            s.text(9, h - 2, w - 9, CYAN, BAR, &label);
+            s.text(9, status, w - 9, CYAN, BAR, &label);
         } else if self.output_focused() {
             let (row, col) = self.log.output_point();
             let count = self.log.lines.len();
@@ -763,7 +777,7 @@ impl App {
             };
             s.text(
                 9,
-                h - 2,
+                status,
                 w - 9,
                 CYAN,
                 BAR,
@@ -793,14 +807,14 @@ impl App {
                     tree.index + 1,
                     tree.rows.len()
                 );
-                s.text(9, h - 2, w - 9, CYAN, BAR, &label);
+                s.text(9, status, w - 9, CYAN, BAR, &label);
                 let x = 9 + columns(&label);
                 if let Some(path) = path
                     && x < w
                 {
                     s.text(
                         x,
-                        h - 2,
+                        status,
                         w - x,
                         TEXT,
                         BAR,
@@ -808,9 +822,7 @@ impl App {
                     );
                 }
             }
-        } else if self.view == View::Diff
-            && let Some(d) = &self.git.diff
-        {
+        } else if let Some(d) = self.active_diff() {
             let from = match &d.source.version {
                 Version::Work => "Индекс → рабочая копия".to_string(),
                 Version::Index => "HEAD → индекс".to_string(),
@@ -828,20 +840,35 @@ impl App {
             };
             s.text(
                 9,
-                h - 2,
+                status,
                 w - 9,
                 TEXT,
                 BAR,
                 &format!("{from}   {}", d.source.path.display()),
             );
+        } else if self.view == View::Commit
+            && let Some(c) = &self.blame.card
+        {
+            let path = c
+                .files
+                .get(c.selected)
+                .map_or_else(String::new, |f| f.path.display().to_string());
+            s.text(
+                9,
+                status,
+                w - 9,
+                CYAN,
+                BAR,
+                &format!("{}   {path}", &c.id[..8]),
+            );
         } else if self.view == View::Compare
             && let Some(c) = &self.git.compare
         {
-            s.text(9, h - 2, w - 9, CYAN, BAR, &c.title(&self.git.branch));
+            s.text(9, status, w - 9, CYAN, BAR, &c.title(&self.git.branch));
         } else if self.view == View::History {
             s.text(
                 9,
-                h - 2,
+                status,
                 w - 9,
                 TEXT,
                 BAR,
@@ -860,14 +887,19 @@ impl App {
             if let Some(b) = self.tabs.get(self.tab) {
                 let path = b.path.strip_prefix(&self.tree.root).unwrap_or(&b.path);
                 s.file_status(
+                    status,
                     branch,
                     &path.to_string_lossy(),
                     &format!("{}  UTF-8   {}:{}", b.lang(), b.y + 1, b.x + 1),
                 );
+                if status < h - 2 {
+                    blame::draw_status(&mut s, status + 1, &self.blame, &self.settings, b);
+                }
             } else if !branch.is_empty() {
-                s.text(9, h - 2, w - 9, PURPLE, BAR, branch);
+                s.text(9, status, w - 9, PURPLE, BAR, branch);
             }
         }
+        let jump_hint;
         let hint = if self.shell_focused() {
             " Ctrl+Q / [■] завершить   × скрыть   PgUp/Dn прокрутка"
         } else if self.panel == Some(Panel::Terminal) && !self.insert {
@@ -936,6 +968,12 @@ impl App {
             } else {
                 " Enter Diff   Tab коммиты   w правки на диске   b ветка   m merge   o открыть   r обновить   Esc назад"
             }
+        } else if self.view == View::Commit {
+            if self.active_diff().is_some() {
+                " Esc к файлам   [ ] фрагменты   ↑ ↓ строки   ← → сдвиг   q в редактор"
+            } else {
+                " Enter Diff   b ветки   j/k файлы   Esc или q в редактор"
+            }
         } else if self.view == View::Diff
             && self
                 .git
@@ -960,6 +998,12 @@ impl App {
             &unused_hint
         } else if self.panel == Some(Panel::Output) {
             " Space r o перейти в OUTPUT   Esc скрыть   Space r s стоп   Space h помощь"
+        } else if self.focus == Focus::Editor && self.view == View::File && !self.jumps.is_empty() {
+            jump_hint = format!(
+                " {}   gd определение   / поиск   Space h помощь",
+                self.jumps.hint()
+            );
+            &jump_hint
         } else {
             " w/b/e по словам   v выделить   V строки   P вставить ниже   Ctrl+/ комментарий   gd определение   / поиск   Space h помощь"
         };
@@ -1019,6 +1063,7 @@ impl App {
                     | Ask::Repositories(_)
                     | Ask::GitTarget(..)
                     | Ask::Branches(_)
+                    | Ask::CommitBranches
             )
         {
             self.draw_picker(&mut s, p);
@@ -1091,7 +1136,7 @@ impl App {
         } else if self.prefix == " r" {
             s.line(h - 1, BLUE, BG, " Space r   r запуск   s стоп   o OUTPUT   Тесты · a все   f файл   t под курсором   l повторить");
         } else if self.prefix == " g" {
-            s.line(h - 1, BLUE, BG, " Space g   g Git   d сравнить   x конфликты   r репозитории   m merge   M rebase   h история   1/2/3 решение   c коммит   f fetch   p pull   P push");
+            s.line(h - 1, BLUE, BG, " Space g   g Git   b авторы   B коммит строки   d сравнить   x конфликты   r репозитории   m merge   M rebase   h история   1/2/3 решение   c коммит   f fetch   p pull   P push");
         } else if !self.prefix.is_empty() {
             s.line(h - 1, BLUE, BG, &self.prefix.replace(' ', " Space "))
         } else if !self.message.is_empty() {
@@ -1119,7 +1164,7 @@ impl App {
                     frame,
                     &mut s.data,
                     &mut s.cursor,
-                    (side, bottom),
+                    (side, bottom, status),
                     self.view,
                     self.panel,
                 );
@@ -1288,6 +1333,8 @@ impl App {
             BAR,
             if matches!(p.ask, Ask::Repositories(_)) {
                 "  ↑ ↓  Enter выбрать  Esc назад   + Staged   ~ Unstaged   ? Untracked"
+            } else if matches!(p.ask, Ask::CommitBranches) {
+                "  ↑ ↓ выбор   Enter показать имя   Esc назад   Ctrl+U очистить"
             } else if matches!(p.ask, Ask::Branches(_)) {
                 "  ↑ ↓  Enter переключить  Esc назад   ✓ текущая   ↗ удалённая"
             } else {
@@ -1502,7 +1549,7 @@ impl App {
     }
 
     fn draw_panel(&mut self, s: &mut Screen, p: Panel, head: usize) {
-        let n = s.h - 3 - head;
+        let n = self.status_row() - 1 - head;
         let w = s.w;
         s.line(head, DIM, BAR, "");
         let mut start = 0;
@@ -1816,6 +1863,7 @@ impl App {
             return Ok(());
         }
         let (side, bottom) = self.layout();
+        let status = self.status_row();
         if button == 0 && y == bottom && self.panel == Some(Panel::Git) {
             let start = self.grip_start();
             if (start..start + self.repository_button_width(start)).contains(&x) {
@@ -1838,14 +1886,14 @@ impl App {
             let delta = if button == 64 { -3 } else { 3 };
             if self.panel == Some(Panel::Docker)
                 && y > bottom
-                && y < h - 2
+                && y < status
                 && x < self.dimension(Divider::Containers)
             {
                 self.docker.logs_focused = false;
                 self.docker.step(delta);
             } else if self.panel == Some(Panel::Git)
                 && y > bottom
-                && y < h - 2
+                && y < status
                 && x < self.dimension(Divider::Files)
             {
                 self.git.changes.step(delta);
@@ -1862,7 +1910,7 @@ impl App {
             }
             return Ok(());
         }
-        let code = side + gutter_width(self.tabs.get(self.tab).map_or(0, |b| b.lines.len()));
+        let code = self.code_start(side);
         let definition =
             button == 16 && self.view == View::File && (2..bottom).contains(&y) && x >= code;
         if button != 0 && !definition {
@@ -1891,7 +1939,10 @@ impl App {
                     self.launch(false)?
                 }
             }
-        } else if y >= h - 2 {
+        } else if y >= status {
+            if status < h - 2 && y == status + 1 {
+                self.line_commit()?;
+            }
             return Ok(());
         } else if y == bottom {
             if x >= w - 4 {
@@ -1990,6 +2041,8 @@ impl App {
                 b.click(row, b.left + part.column(x.saturating_sub(code)));
                 if definition {
                     self.go_definition()?
+                } else if x < code - gutter_width(b.lines.len()) {
+                    self.line_commit()?
                 } else if x < code {
                     self.breakpoint()?
                 } else {
@@ -2182,9 +2235,11 @@ impl App {
                     )
                 }
             }
-        } else if let Some(d) = &self.git.diff {
+        } else if let Some(d) = self.active_diff() {
             s.line(2, TEXT, BAR, "");
-            if d.source.version == Version::Conflict {
+            if self.view == View::Commit {
+                s.text(0, 2, 24, CYAN, BAR, " ← Назад   Только чтение");
+            } else if d.source.version == Version::Conflict {
                 s.text(0, 2, 12, BG, CYAN, " ↵ Решить");
                 s.text(12, 2, 6, TEXT, SELECT, " O всё");
                 s.text(18, 2, 6, TEXT, SELECT, " T всё");
@@ -2299,6 +2354,10 @@ impl App {
                 }
                 s.text(mid - 1, y, 1, if active { BLUE } else { DIM }, BAR, "│");
             }
+        } else if self.view == View::Commit
+            && let Some(card) = &self.blame.card
+        {
+            blame::draw_card(s, card, bottom);
         }
     }
 }

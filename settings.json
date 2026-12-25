@@ -18,6 +18,16 @@
     "git": { "family": null, "size": null },
     "terminal": { "family": null, "size": null }
   },
+  "git_blame": {
+    "enabled": false,
+    "show_status_line": true,
+    "delay_ms": 400,
+    "color": "#737994",
+    "show_author": true,
+    "show_date": true,
+    "show_hash": true,
+    "show_message": true
+  },
   "git_colors": {
     "staged": "#5FD787",
     "unstaged": "#FF8700",

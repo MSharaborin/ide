@@ -260,6 +260,9 @@ impl Buffer {
         next.points.retain(|&row| row < next.lines.len());
         *self = next;
     }
+    pub fn contents(&self) -> String {
+        self.lines.join(if self.crlf { "\r\n" } else { "\n" })
+    }
     pub fn dirty(&self) -> bool {
         self.rev != self.saved
     }
@@ -284,7 +287,7 @@ impl Buffer {
             return Ok(());
         }
         self.check_disk()?;
-        let data = self.lines.join(if self.crlf { "\r\n" } else { "\n" });
+        let data = self.contents();
         fs::write(&self.path, &data)?;
         self.original = data;
         self.saved = self.rev;

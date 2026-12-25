@@ -1,3 +1,4 @@
+pub mod blame;
 mod branches;
 pub mod compare;
 pub mod conflicts;

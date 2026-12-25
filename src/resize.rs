@@ -61,6 +61,13 @@ impl App {
         value.clamp(min, max)
     }
 
+    /// First row below the editor and optional bottom panel.
+    pub fn status_row(&self) -> usize {
+        self.size
+            .1
+            .saturating_sub(2 + usize::from(self.shows_blame_status()))
+    }
+
     pub fn layout(&self) -> (usize, usize) {
         let side = if self.tree_visible && self.view == View::File {
             self.dimension(Sidebar)
@@ -68,7 +75,7 @@ impl App {
             0
         };
         let height = self.panel.map_or(0, |p| self.dimension(Bottom(p)));
-        (side, self.size.1.saturating_sub(2 + height))
+        (side, self.status_row().saturating_sub(height))
     }
 
     fn inner_divider(&self) -> Option<Divider> {
@@ -84,6 +91,7 @@ impl App {
         match self.view {
             View::File if self.tree_visible => Some(Sidebar),
             View::Diff => Some(Diff),
+            View::Commit if self.active_diff().is_some() => Some(Diff),
             _ => None,
         }
     }
@@ -146,7 +154,7 @@ impl App {
         let (_, bottom) = self.layout();
         let d = if y == bottom && x >= self.grip_start() && x < self.grip_end() {
             return self.panel.map(Bottom);
-        } else if y > bottom && y < self.size.1 - 2 {
+        } else if y > bottom && y < self.status_row() {
             self.inner_divider()?
         } else if y < bottom && (y >= 3 || (self.view == View::File && y >= 1)) {
             self.main_divider()?
@@ -225,7 +233,7 @@ impl App {
             Mouse(x, y, 32) | Release(x, y) if state.drag.is_some() => {
                 let d = state.drag.unwrap();
                 let value = if matches!(d, Bottom(_)) {
-                    self.size.1.saturating_sub(y.saturating_add(2))
+                    self.status_row().saturating_sub(y)
                 } else {
                     x + 1
                 };

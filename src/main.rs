@@ -84,6 +84,7 @@ enum Ask {
     Origin,
     Commit,
     Branches(Vec<git::Branch>),
+    CommitBranches,
     GitTarget(git::operations::Target, Vec<String>),
     GitConfirm(Box<git::operations::Request>),
     Squash(git::operations::Squash),
@@ -150,6 +151,7 @@ struct App {
     restart: Option<PathBuf>,
     restoring: session::Reviews,
     git: Git,
+    blame: git::blame::Blame,
     git_drafts: std::collections::HashMap<PathBuf, String>,
     docker: docker::Docker,
     log: Log,
@@ -172,7 +174,7 @@ struct App {
     resize: Option<resize::Resize>,
     lsp: lsp::Manager,
     ruff: ruff::Checker,
-    jumps: Vec<definition::Position>,
+    jumps: definition::History,
     editor_drag: Option<(usize, usize)>,
     drag_scroll: Option<drag_scroll::DragScroll>,
     scrollbar_drag: bool,
@@ -207,6 +209,7 @@ impl App {
             restart: None,
             restoring: Default::default(),
             git,
+            blame: Default::default(),
             git_drafts: Default::default(),
             docker: Default::default(),
             log: Log::default(),
@@ -229,7 +232,7 @@ impl App {
             resize: None,
             lsp: Default::default(),
             ruff: Default::default(),
-            jumps: vec![],
+            jumps: Default::default(),
             editor_drag: None,
             drag_scroll: None,
             scrollbar_drag: false,
@@ -289,11 +292,8 @@ impl App {
     fn center_editor_cursor(&mut self) {
         let (side, bottom) = self.layout();
         let height = bottom.saturating_sub(2);
+        let width = self.size.0.saturating_sub(self.code_start(side));
         let b = &mut self.tabs[self.tab];
-        let width = self
-            .size
-            .0
-            .saturating_sub(side + ui::gutter_width(b.lines.len()));
         b.sync_wrap(&self.settings, width);
         b.set_screen_top(b.screen_row().saturating_sub(height / 2));
     }
@@ -330,6 +330,7 @@ impl App {
             let timeout = if self.job.is_some()
                 || self.lsp.waiting()
                 || self.git.job.is_some()
+                || self.blame.running()
                 || self.search.as_ref().is_some_and(search::Search::running)
             {
                 12

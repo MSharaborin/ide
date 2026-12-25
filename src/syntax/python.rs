@@ -67,6 +67,13 @@ impl Python {
         (self.scan(before, |_, _| {}), previous, self.brackets)
     }
 
+    fn bracket_depth(&mut self) -> &mut usize {
+        match self.stack.last_mut() {
+            Some(Frame::Expression(depth)) => depth,
+            _ => &mut self.brackets,
+        }
+    }
+
     fn scan<'a>(&mut self, mut s: &'a str, mut emit: impl FnMut(&'a str, u8)) -> Cursor<'a> {
         use Frame::*;
         let mut opener = "";
@@ -106,10 +113,7 @@ impl Python {
                         self.stack.push(Literal { quote, formatted });
                         self.literal(s, start, quote, formatted)
                     } else {
-                        let depth = match self.stack.last_mut() {
-                            Some(Expression(depth)) => depth,
-                            _ => &mut self.brackets,
-                        };
+                        let depth = self.bracket_depth();
                         match s.as_bytes()[0] {
                             b'(' | b'[' | b'{' => *depth += 1,
                             b')' | b']' | b'}' => *depth = depth.saturating_sub(1),
@@ -148,7 +152,11 @@ impl Python {
                 b'\'' | b'"' if s[i..].starts_with(quote) => {
                     self.stack.pop();
                     i += quote.len();
-                    if !formatted && s[i..].trim_start().starts_with(':') {
+                    // A top-level colon ends a statement header or starts an f-string format.
+                    if !formatted
+                        && *self.bracket_depth() > 0
+                        && s[i..].trim_start().starts_with(':')
+                    {
                         return (i, CYAN);
                     }
                     break;
